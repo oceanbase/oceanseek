@@ -1,3 +1,5 @@
+set @obd_init_query_timeout = @@session.ob_query_timeout;
+set @@session.ob_query_timeout = 200000000;
 system sleep 5;
 alter system set balancer_idle_time = '10s';
 create user if not exists 'admin' IDENTIFIED BY 'admin';
@@ -10,19 +12,30 @@ grant all on *.* to 'admin' WITH GRANT OPTION;
 
 
 alter system set enable_syslog_wf=false;
-set @@session.ob_query_timeout = 200000000;
 
 source init_create_tenant_routines.sql;
 
 call adjust_sys_resource();
-call create_tenant_with_arg('mysql', 'mysql', '2c2g', '');
+-- A previous init may have created the tenant before a later ALTER failed.
+delimiter /
+drop procedure if exists obd_init_mysql_test_tenant;/
+create procedure obd_init_mysql_test_tenant()
+begin
+  if not exists (select 1 from oceanbase.DBA_OB_TENANTS
+                 where tenant_name = 'mysql' and tenant_type = 'USER'
+                   and compatibility_mode = 'MYSQL' and status = 'NORMAL') then
+    call create_tenant_with_arg('mysql', 'mysql', '2c2g', '');
+  end if;
+end /
+delimiter ;
+call obd_init_mysql_test_tenant();
+drop procedure obd_init_mysql_test_tenant;
 
+system sleep 5;
 /****************************** ATTENTION ******************************/
 /* The tenant=all will be deprecated. If you want all tenants to be    */
 /* modified, use tenant=sys & tenant=all_user & tenant=all_meta.       */
 /***********************************************************************/
-set @@session.ob_query_timeout = 10000000;
-system sleep 5;
 alter tenant sys set variables recyclebin = 'on';
 alter tenant sys set variables ob_enable_truncate_flashback = 'on';
 alter tenant mysql set variables ob_tcp_invited_nodes='%';
@@ -65,3 +78,4 @@ alter system set _force_enable_plan_tracing = false tenant all_meta;
 alter system set _enable_sql_audit_query_sql = true tenant sys;
 alter system set _enable_sql_audit_query_sql = true tenant all_user;
 alter system set _enable_sql_audit_query_sql = true tenant all_meta;
+set @@session.ob_query_timeout = @obd_init_query_timeout;

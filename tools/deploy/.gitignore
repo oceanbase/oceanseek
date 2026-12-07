@@ -1,4 +1,5 @@
 /mysqltest
+/.obd-staging/
 /mysqltest.down
 /ob1mysql.sh
 bquery/*

@@ -1,8 +1,9 @@
 use oceanbase;
 create user if not exists 'admin' IDENTIFIED BY 'admin';
 grant all on *.* to 'admin' WITH GRANT OPTION;
-create database obproxy;
+create database if not exists obproxy;
 
 system sleep 5;
+set @@session.ob_query_timeout = 200000000;
 ANALYZE TABLE OCEANBASE.__ALL_VIRTUAL_CORE_ALL_TABLE COMPUTE STATISTICS;
 ANALYZE TABLE OCEANBASE.__ALL_VIRTUAL_CORE_COLUMN_TABLE COMPUTE STATISTICS;
