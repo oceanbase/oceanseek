@@ -85,7 +85,7 @@ For more information, please refer to [Customer Cases](https://www.oceanbase.com
 
 # System Architecture
 
-OceanSeek decouples compute, log, and storage into three layers: stateless compute nodes, a replicated LogService for transaction durability, and object storage for persistent data. For more information, please refer to the [System Architecture Introduction](https://docs.oceanbase.com/oceanseek/system-architecture).
+OceanSeek decouples compute, log, and storage into three layers: stateless compute nodes, a replicated LogService for transaction durability, and object storage for persistent data. For more information, please refer to the [System Architecture Introduction](https://docs.oceanbase.com/oceanbase-ai-database/system-architecture).
 
 # Contributing
 

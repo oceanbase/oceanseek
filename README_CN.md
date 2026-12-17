@@ -73,7 +73,7 @@ OceanBase 已服务超过 2000 家来自不同行业的客户，包括金融服�
 更详细的信息请参考[客户案例](https://www.oceanbase.com/customer)。
 
 # 系统架构
-OceanSeek 将计算、日志、存储三层解耦：计算节点无状态，事务日志由独立的日志服务多副本保障，全量数据持久化在对象存储。详见 [系统架构介绍](https://www.oceanbase.com/docs/common-oceanseek-1000000007251078)。
+OceanSeek 将计算、日志、存储三层解耦：计算节点无状态，事务日志由独立的日志服务多副本保障，全量数据持久化在对象存储。详见 [系统架构介绍](https://www.oceanbase.com/docs/common-oceanbase-database-ai-1000000007088229)。
 
 # 社区贡献
 
