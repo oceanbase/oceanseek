@@ -32,7 +32,7 @@
 
 [English](README.md) | 中文版 | [日本語版](README_JA.md)
 
-**OceanSeek** 是 OceanBase AI 数据库的开源发行版。
+**OceanSeek** 是 OceanBase AI 数据库的开源社区版。
 
 OceanSeek是新一代**多模融合、湖库一体的存算分离分布式数据库**。它构建在 OceanBase 经过大规模生产验证的分布式底座之上，面向 AI 应用、Agent 数据管理、多模态数据处理、RAG/语义搜索与湖仓分析等场景，将关系、宽表、向量、JSON、文本、空间等多种数据模型统一到同一套事务、权限、版本与生命周期机制之下。
 

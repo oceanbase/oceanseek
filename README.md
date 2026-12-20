@@ -33,7 +33,7 @@
 
 English | [中文版](README_CN.md) | [日本語版](README_JA.md)
 
-**OceanSeek** is the open-source distribution of the OceanBase AI database.
+**OceanSeek** is the open-source community edition of OceanBase AI Database.
 
 OceanSeek is a next-generation distributed database featuring an integrated lakebase architecture with disaggregated storage and compute. Built on OceanBase's large-scale, production-proven distributed platform, it is designed for AI applications, agent data management, multimodal data processing, RAG and semantic search, and lakehouse analytics. It unifies multiple data models, including relational, wide-column, vector, JSON, text, and spatial data, under a single set of transaction, access control, versioning, and lifecycle management mechanisms.
 
