@@ -81,6 +81,14 @@ fn serve(s: &Settings) -> Result<(), String> {
     let sock = s.file("sock");
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).map_err(|e| format!("{}: {e}", sock.display()))?;
+    // Every mount needs five zeroed 16 MB buffers and uses little of them. Fresh pages from
+    // the kernel are free until touched, but by default glibc stops asking for them after
+    // the first unmount and clears used memory instead, which takes 10 to 20 ms.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 8 << 20);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 32 << 20);
+    }
     let db = db::Db::new(&s.host, s.port, &s.user, &env("OCEANFS_PASSWORD", ""), &s.database);
     let mb: usize = env("OCEANFS_CACHE_MB", "256").parse().map_err(|_| "OCEANFS_CACHE_MB is not a number")?;
     daemon::run(listener, db, mb << 20);

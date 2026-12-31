@@ -4,10 +4,10 @@
 //! branches. Everything durable is in OceanSeek: killing it loses no committed state.
 
 use crate::branch::Branch;
-use crate::db::{Cache, Db, Error, Res, DUPLICATE};
+use crate::db::{Cache, Db, Error, Info, Res, DUPLICATE};
 use crate::fs::Fs;
 use crate::import::import;
-use crate::mount::{attach, detach, is_stale, source, SUBTYPE};
+use crate::mount::{self, detach, is_stale, source, SUBTYPE};
 use crate::tree::Tree;
 use fuser::{BackgroundSession, Config, MountOption, Session, SessionACL};
 use std::collections::{HashMap, HashSet};
@@ -66,6 +66,8 @@ impl Drop for Entered<'_> {
 
 #[derive(Default)]
 struct Warm {
+    /// Branches forked here and not mounted since.
+    forked: HashMap<Vec<u8>, Info>,
     /// Branch id to journal position, image and time of last use.
     map: HashMap<u64, (u64, Tree, u64)>,
     clock: u64,
@@ -87,6 +89,20 @@ impl Warm {
         let e = self.map.get_mut(&id).filter(|e| e.0 == seq)?;
         e.2 = self.clock;
         Some(e.1.clone())
+    }
+}
+
+impl Mounted {
+    /// Persist everything after the mount was detached. Returns the final image.
+    fn close(mut self) -> Res<(u64, Tree)> {
+        // Wait for queued requests, but do not unmount the path again, as something else
+        // may be mounted there by now.
+        if let Some(s) = self.session.take() {
+            let _ = s.join();
+        }
+        let last = self.branch.stop()?;
+        let _ = self.committer.join();
+        Ok(last)
     }
 }
 
@@ -126,15 +142,10 @@ impl Daemon {
     }
 
     /// Persist and forget a mount whose session is over.
-    fn retire(&self, mut m: Mounted) -> Res<()> {
-        // Already detached: wait for queued requests, but do not unmount the path again,
-        // as something else may be mounted there by now.
-        if let Some(s) = m.session.take() {
-            let _ = s.join();
-        }
-        let (seq, tree) = m.branch.stop()?;
-        let _ = m.committer.join();
-        self.remember(m.branch.id, seq, tree);
+    fn retire(&self, m: Mounted) -> Res<()> {
+        let id = m.branch.id;
+        let (seq, tree) = m.close()?;
+        self.remember(id, seq, tree);
         Ok(())
     }
 
@@ -180,19 +191,24 @@ impl Daemon {
         let (a, b) = (src.min(name), src.max(name));
         let _first = self.claim(a);
         let _second = (a != b).then(|| self.claim(b));
-        let (id, tree) = match self.live(src) {
+        let (info, tree) = match self.live(src) {
             Some((b, _)) => {
-                let (id, tree) = b.fork(name).map_err(exists)?;
-                (id, Some(tree))
+                let (info, tree) = b.fork(name).map_err(exists)?;
+                (info, Some(tree))
             }
             None => {
                 let i = self.db.info(src)?.ok_or_else(|| Error::from(format!("no branch '{}'", show(src))))?;
                 let tree = self.warm.lock().unwrap().get(i.id, i.seq);
-                (self.db.fork(i.id, i.seq, name).map_err(exists)?, tree)
+                (Info::child(self.db.fork(i.id, i.seq, name).map_err(exists)?, i.id, i.seq), tree)
             }
         };
         if let Some(tree) = tree {
-            self.remember(id, 0, tree);
+            let mut warm = self.warm.lock().unwrap();
+            warm.put(info.id, 0, tree);
+            if warm.forked.len() >= WARM {
+                warm.forked.clear();
+            }
+            warm.forked.insert(name.to_vec(), info);
         }
         Ok(format!("forked '{}' from '{}'\n", show(name), show(src)))
     }
@@ -202,7 +218,17 @@ impl Daemon {
         if let Some((_, at)) = self.live(name) {
             return Err(format!("branch '{}' is already mounted at {}", show(name), at.display()).into());
         }
-        let info = self.db.info(name)?.ok_or_else(|| Error::from(format!("no branch '{}'", show(name))))?;
+        let lookup = || self.db.info(name)?.ok_or_else(|| Error::from(format!("no branch '{}'", show(name))));
+        // A branch just forked here is most likely unchanged, so mount it while asking.
+        let (info, guess) = {
+            let mut warm = self.warm.lock().unwrap();
+            let forked = warm.forked.remove(name).and_then(|i| warm.get(i.id, i.seq).map(|t| (i, t)));
+            drop(warm);
+            match forked {
+                Some((info, tree)) => (info, Some(tree)),
+                None => (lookup()?, None),
+            }
+        };
         if is_stale(path) {
             detach(path, true)?;
         }
@@ -212,12 +238,40 @@ impl Daemon {
         if self.mounts.lock().unwrap().iter().any(|m| m.path == path) {
             return Err(format!("{} is already a mountpoint", path.display()).into());
         }
+        let done = |m: Mounted| {
+            let text = format!("mounted '{}' at {}\n", show(name), m.path.display());
+            self.mounts.lock().unwrap().push(m);
+            Ok(text)
+        };
+
+        let info = match guess {
+            None => info,
+            Some(tree) => {
+                let (mounted, now) = std::thread::scope(|s| {
+                    let now = s.spawn(lookup);
+                    (self.attach(name, &path, &info, tree), now.join().unwrap())
+                });
+                if now.as_ref().is_ok_and(|n| *n == info) {
+                    return done(mounted?);
+                }
+                // Another host changed or dropped it.
+                if let Ok(m) = mounted {
+                    detach(&path, true)?;
+                    m.close()?;
+                }
+                now?
+            }
+        };
         let warm = self.warm.lock().unwrap().get(info.id, info.seq);
         let tree = match warm {
             Some(t) => t,
             None => self.db.load(&info, info.seq)?,
         };
-        let (branch, committer) = Branch::start(self.db.clone(), self.cache.clone(), &info, tree);
+        done(self.attach(name, &path, &info, tree)?)
+    }
+
+    fn attach(&self, name: &[u8], path: &Path, info: &Info, tree: Tree) -> Res<Mounted> {
+        let (branch, committer) = Branch::start(self.db.clone(), self.cache.clone(), info, tree);
         let ended = Arc::new(AtomicBool::new(false));
         let fs = Fs {
             branch: branch.clone(),
@@ -234,11 +288,11 @@ impl Daemon {
         config.n_threads = Some(4);
         let session = if unsafe { libc::geteuid() } == 0 {
             config.acl = SessionACL::All;
-            fuser::spawn_mount(fs, &path, &config)
+            fuser::spawn_mount(fs, path, &config)
         } else {
-            attach(&path, &show(name)).and_then(|fd| {
+            mount::attach(path, &show(name)).and_then(|fd| {
                 let session = Session::from_fd(fs, fd, SessionACL::Owner, config).and_then(Session::spawn);
-                session.inspect_err(|_| drop(detach(&path, true)))
+                session.inspect_err(|_| drop(detach(path, true)))
             })
         };
         let session = match session {
@@ -249,9 +303,7 @@ impl Daemon {
                 return Err(format!("cannot mount at {}: {e}", path.display()).into());
             }
         };
-        let text = format!("mounted '{}' at {}\n", show(name), path.display());
-        self.mounts.lock().unwrap().push(Mounted { name: name.to_vec(), path, branch, committer, session: Some(session), ended });
-        Ok(text)
+        Ok(Mounted { name: name.to_vec(), path: path.into(), branch, committer, session: Some(session), ended })
     }
 
     fn unmount(&self, target: &[u8], path: &Path) -> Res<String> {

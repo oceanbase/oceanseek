@@ -98,7 +98,7 @@ const SCHEMA: [&str; 3] = [
         PRIMARY KEY (branch, id))",
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Info {
     pub id: u64,
     pub parent: u64,
@@ -106,6 +106,13 @@ pub struct Info {
     /// Last committed journal row, 0 if the branch has none of its own.
     pub seq: u64,
     pub max_obj: u64,
+}
+
+impl Info {
+    /// What the database holds for a branch that has just been forked.
+    pub fn child(id: u64, parent: u64, fork_seq: u64) -> Info {
+        Info { id, parent, fork_seq, seq: 0, max_obj: 0 }
+    }
 }
 
 pub struct Db {

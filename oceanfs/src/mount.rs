@@ -36,19 +36,24 @@ pub fn attach(path: &Path, branch: &str) -> Result<OwnedFd> {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn();
-        let child = match child {
+        let mut child = match child {
             Ok(c) => c,
             Err(e) => {
                 last = Error::new(e.kind(), format!("{helper}: {e}"));
                 continue;
             }
         };
-        let fd = receive_fd(&ours); // fails once the helper exits without sending one
-        let out = child.wait_with_output()?;
-        return fd.map_err(|e| match out.stderr.is_empty() {
-            true => e,
-            false => Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string()),
-        });
+        // The descriptor arrives once the mount is complete, or never if the helper fails.
+        return match receive_fd(&ours) {
+            Ok(fd) => {
+                std::thread::spawn(move || child.wait());
+                Ok(fd)
+            }
+            Err(e) => match child.wait_with_output()?.stderr.as_slice() {
+                [] => Err(e),
+                text => Err(Error::other(String::from_utf8_lossy(text).trim().to_string())),
+            },
+        };
     }
     Err(last)
 }
