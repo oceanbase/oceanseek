@@ -204,7 +204,16 @@ fn env_mb(key: &str, default: usize) -> usize {
 impl Engine {
     /// Load all workspaces and start the committer and the garbage collector.
     pub fn open(store: Arc<dyn Store>, ids: Arc<PackIds>) -> Result<Arc<Engine>, String> {
-        let log = store.load().map_err(|e| e.to_string())?;
+        // The server may just be starting.
+        let start = Instant::now();
+        let log = loop {
+            match store.load() {
+                Err(StoreError::Unavailable(_)) if start.elapsed() < Duration::from_secs(30) => {
+                    std::thread::sleep(Duration::from_millis(100))
+                }
+                other => break other.map_err(|e| e.to_string())?,
+            }
+        };
         let mut images = Images::new();
         let (mut seq, mut bytes) = (0, 0);
         for (id, data) in log {
