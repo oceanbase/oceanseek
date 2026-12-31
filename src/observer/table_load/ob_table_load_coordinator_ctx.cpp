@@ -210,6 +210,9 @@ int ObTableLoadCoordinatorCtx::advance_status(ObTableLoadStatusType status)
       FLOG_INFO("LOAD DATA COORDINATOR advance status", K(status));
     }
   }
+  if (OB_SUCC(ret) && ObTableLoadStatusType::MERGED == status) {
+    ctx_->merge_event_.notify();
+  }
   return ret;
 }
 
@@ -231,24 +234,28 @@ int ObTableLoadCoordinatorCtx::set_status_error(int error_code)
       FLOG_INFO("LOAD DATA COORDINATOR status error", KR(error_code_), K(lbt()));
     }
   }
+  ctx_->merge_event_.notify();
   return ret;
 }
 
 int ObTableLoadCoordinatorCtx::set_status_abort(int error_code)
 {
   int ret = OB_SUCCESS;
-  obsys::ObWLockGuard<> guard(status_lock_);
-  if (ObTableLoadStatusType::ABORT == status_) {
-    LOG_INFO("LOAD DATA COORDINATOR already abort");
-  } else {
-    status_ = ObTableLoadStatusType::ABORT;
-    if (OB_SUCCESS == error_code_) {
-      error_code_ = (OB_SUCCESS != error_code ? error_code : OB_CANCELED);
+  {
+    obsys::ObWLockGuard<> guard(status_lock_);
+    if (ObTableLoadStatusType::ABORT == status_) {
+      LOG_INFO("LOAD DATA COORDINATOR already abort");
+    } else {
+      status_ = ObTableLoadStatusType::ABORT;
+      if (OB_SUCCESS == error_code_) {
+        error_code_ = (OB_SUCCESS != error_code ? error_code : OB_CANCELED);
+      }
+      table_load_status_to_string(status_, ctx_->job_stat_->coordinator_.status_);
+      add_to_all_server_event(error_code_);
+      FLOG_INFO("LOAD DATA COORDINATOR status abort", KR(error_code_), K(lbt()));
     }
-    table_load_status_to_string(status_, ctx_->job_stat_->coordinator_.status_);
-    add_to_all_server_event(error_code_);
-    FLOG_INFO("LOAD DATA COORDINATOR status abort", KR(error_code_), K(lbt()));
   }
+  ctx_->merge_event_.notify();
   return ret;
 }
 

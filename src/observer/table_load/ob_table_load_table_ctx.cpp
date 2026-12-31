@@ -72,6 +72,7 @@ int ObTableLoadTableCtx::init(const ObTableLoadParam &param,
                               ObExecContext *exec_ctx) 
 {
   int ret = OB_SUCCESS;
+  int tmp_ret = OB_SUCCESS;
   if (IS_INIT) {
     ret = OB_INIT_TWICE;
     LOG_WARN("ObTableLoadTableCtx init twice", KR(ret));
@@ -83,6 +84,10 @@ int ObTableLoadTableCtx::init(const ObTableLoadParam &param,
     ret = OB_INVALID_ARGUMENT;
     LOG_WARN("invalid args", KR(ret), K(des_exec_ctx_serialized_str.empty()), KP(exec_ctx));
   } else {
+    // A failed notification setup only disables the local fast path.
+    if (OB_TMP_FAIL(merge_event_.init())) {
+      LOG_WARN("falling back to timed merge polling", KR(tmp_ret));
+    }
     param_ = param;
     ddl_param_ = ddl_param;
     if (OB_FAIL(schema_.init(param_.tenant_id_, param_.table_id_, ddl_param.schema_version_))) {

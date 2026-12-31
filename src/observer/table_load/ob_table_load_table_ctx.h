@@ -8,6 +8,7 @@
 #include "lib/list/ob_dlink_node.h"
 #include "lib/utility/ob_print_utils.h"
 #include "observer/table_load/ob_table_load_exec_ctx.h"
+#include "observer/table_load/ob_table_load_merge_event.h"
 #include "observer/table_load/ob_table_load_object_allocator.h"
 #include "observer/table_load/ob_table_load_schema.h"
 #include "observer/table_load/ob_table_load_struct.h"
@@ -80,6 +81,7 @@ private:
   void unregister_job_stat();
   int new_exec_ctx(const common::ObString &exec_ctx_serialized_str);
 public:
+  ObTableLoadMergeEvent merge_event_;
   ObTableLoadParam param_;
   ObTableLoadDDLParam ddl_param_;
   ObTableLoadSchema schema_; // origin table load schema

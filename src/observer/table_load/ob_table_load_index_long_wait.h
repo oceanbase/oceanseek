@@ -20,15 +20,17 @@ public:
     : wait_us_(wait_us), max_wait_us_(max_wait_us) {}
   virtual ~ObTableLoadIndexLongWait() {}
 
-  void wait()
+  int64_t next_wait_us()
   {
+    int64_t delay = max_wait_us_;
     if (wait_us_ < max_wait_us_) {
-      ob_usleep(wait_us_);
-      wait_us_ = 2 * wait_us_;
-    } else {
-      ob_usleep(max_wait_us_);
+      delay = wait_us_;
+      wait_us_ *= 2;
     }
+    return delay;
   }
+
+  void wait() { ob_usleep(next_wait_us()); }
 
 private:
   DISALLOW_COPY_AND_ASSIGN(ObTableLoadIndexLongWait);

@@ -11,6 +11,7 @@
 #include "observer/table_load/ob_table_load_coordinator_trans.h"
 #include "observer/table_load/ob_table_load_error_row_handler.h"
 #include "observer/table_load/ob_table_load_store.h"
+#include "observer/table_load/ob_table_load_store_ctx.h"
 #include "observer/table_load/ob_table_load_table_ctx.h"
 #include "observer/table_load/ob_table_load_task.h"
 #include "observer/table_load/ob_table_load_task_scheduler.h"
@@ -1208,7 +1209,16 @@ public:
       else if (OB_FAIL(coordinator.check_peers_merge_result(is_merge_finish))) {
         LOG_WARN("fail to check peers merge result", KR(ret));
       } else if (!is_merge_finish) {
-        wait_obj.wait();
+        const auto &stores = ctx_->coordinator_ctx_->store_infos_;
+        if (1 == stores.count() && ObTableLoadUtils::is_local_addr(stores.at(0).addr_)) {
+          ctx_->merge_event_.wait_if(wait_obj.next_wait_us(), [this] {
+            return ObTableLoadStatusType::MERGING == ctx_->coordinator_ctx_->get_status()
+                && ObTableLoadStatusType::MERGING == ctx_->store_ctx_->get_status();
+          });
+        } else {
+          // A remote peer cannot notify this observer.
+          wait_obj.wait();
+        }
       } else {
         break;
       }

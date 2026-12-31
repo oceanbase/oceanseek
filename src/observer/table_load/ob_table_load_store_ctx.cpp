@@ -360,6 +360,9 @@ int ObTableLoadStoreCtx::advance_status(ObTableLoadStatusType status)
       FLOG_INFO("LOAD DATA STORE advance status", K(status));
     }
   }
+  if (OB_SUCC(ret) && ObTableLoadStatusType::MERGED == status) {
+    ctx_->merge_event_.notify();
+  }
   return ret;
 }
 
@@ -386,6 +389,7 @@ int ObTableLoadStoreCtx::set_status_error(int error_code)
       dag_exec_ctx_.dag_->simply_set_stop();
     }
   }
+  ctx_->merge_event_.notify();
   return ret;
 }
 
@@ -409,6 +413,7 @@ int ObTableLoadStoreCtx::set_status_abort(int error_code)
     dag_exec_ctx_.dag_->set_ret_code(error_code_);
     dag_exec_ctx_.dag_->simply_set_stop();
   }
+  ctx_->merge_event_.notify();
   return ret;
 }
 

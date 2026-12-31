@@ -7,6 +7,7 @@
 
 #include "observer/table_load/ob_table_load_instance.h"
 #include "observer/table_load/ob_table_load_coordinator.h"
+#include "observer/table_load/ob_table_load_coordinator_ctx.h"
 #include "observer/table_load/ob_table_load_index_long_wait.h"
 #include "observer/table_load/ob_table_load_redef_table.h"
 #include "observer/table_load/ob_table_load_table_ctx.h"
@@ -694,7 +695,11 @@ int ObTableLoadInstance::end_direct_load(const bool commit)
           switch (status) {
             case ObTableLoadStatusType::FROZEN:
             case ObTableLoadStatusType::MERGING:
-              wait_obj.wait();
+              table_ctx_->merge_event_.wait_if(wait_obj.next_wait_us(), [this] {
+                const auto current = table_ctx_->coordinator_ctx_->get_status();
+                return ObTableLoadStatusType::FROZEN == current
+                    || ObTableLoadStatusType::MERGING == current;
+              });
               break;
             case ObTableLoadStatusType::MERGED:
               break;

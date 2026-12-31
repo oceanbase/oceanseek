@@ -16,6 +16,7 @@ ob_unittest(test_obkv_config tableapi/test_obkv_config.cpp)
 storage_unittest(test_share_storage_net_throt_manager net/test_share_storage_net_throt_manager.cpp)
 storage_unittest(test_table_load_table_op_trans_param
   table_load/test_table_load_table_op_trans_param.cpp)
+ob_unittest(test_table_load_merge_event table_load/test_table_load_merge_event.cpp)
 ob_unittest(test_table_load_store_trans_px_writer
   table_load/test_table_load_store_trans_px_writer.cpp)
 ob_unittest(test_uniq_task_queue)
