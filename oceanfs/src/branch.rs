@@ -138,7 +138,7 @@ impl Branch {
             let st = self.lock();
             (st.seq, st.committed.clone())
         };
-        Ok((Info::child(self.db.fork(self.id, seq, name)?, self.id, seq), tree))
+        Ok((Info::child(self.db.fork_mounted(self.id, seq, name)?, self.id, seq), tree))
     }
 
     /// Persist everything and end the committer. Returns the final image.

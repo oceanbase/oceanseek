@@ -286,26 +286,44 @@ impl Db {
 
     /// Record `src` as of journal row `seq` under a new name.
     ///
+    /// For a branch mounted here, whose journal nobody else compacts. The locking read
+    /// orders this against a concurrent drop, and one statement is the cheapest commit.
+    pub fn fork_mounted(&self, src: u64, seq: u64, name: &[u8]) -> Res<u64> {
+        let sql = format!(
+            "INSERT INTO ofs_branch (name, parent, fork_seq)
+             SELECT {}, id, {seq} FROM ofs_branch WHERE id = {src} AND name IS NOT NULL FOR UPDATE",
+            hex(name)
+        );
+        self.fork_with(&sql, 1, src, seq, name)
+    }
+
+    /// The same for any branch.
+    ///
     /// The row lock orders this against compaction and drop, so the rows and objects
     /// the child depends on cannot be reclaimed concurrently. If they already were, this
     /// fails with `MOVED`. One round trip.
     pub fn fork(&self, src: u64, seq: u64, name: &[u8]) -> Res<u64> {
-        let name = hex(name);
         let sql = format!(
             "BEGIN; SELECT id FROM ofs_branch WHERE id = {src} FOR UPDATE;
              INSERT INTO ofs_branch (name, parent, fork_seq)
-                SELECT {name}, id, {seq} FROM ofs_branch WHERE id = {src} AND name IS NOT NULL
+                SELECT {}, id, {seq} FROM ofs_branch WHERE id = {src} AND name IS NOT NULL
                 AND ({seq} = 0 OR EXISTS (SELECT 1 FROM ofs_journal WHERE branch = {src} AND seq = {seq}));
-             COMMIT"
+             COMMIT",
+            hex(name)
         );
+        self.fork_with(&sql, 3, src, seq, name)
+    }
+
+    /// `insert` is the position of the statement that creates the child.
+    fn fork_with(&self, sql: &str, insert: usize, src: u64, seq: u64, name: &[u8]) -> Res<u64> {
         let mut retried = false;
         self.run(|c| {
             let r = (|| -> Res<u64> {
-                let mut res = c.query_iter(&sql)?;
+                let mut res = c.query_iter(sql)?;
                 let (mut n, mut id) = (0, 0);
                 while let Some(set) = res.iter() {
                     n += 1;
-                    if n == 3 && set.affected_rows() > 0 {
+                    if n == insert && set.affected_rows() > 0 {
                         id = set.last_insert_id().unwrap_or(0);
                     }
                     for row in set {
@@ -332,7 +350,8 @@ impl Db {
                 Err(e) if !(retried && e.code == DUPLICATE) => Err(e),
                 _ => {
                     let sql = format!(
-                        "SELECT id FROM ofs_branch WHERE name = {name} AND parent = {src} AND fork_seq = {seq}"
+                        "SELECT id FROM ofs_branch WHERE name = {} AND parent = {src} AND fork_seq = {seq}",
+                        hex(name)
                     );
                     let id: Option<u64> = c.query_first(sql)?;
                     let moved = Error { msg: "the source branch changed".into(), code: MOVED, transient: false };
