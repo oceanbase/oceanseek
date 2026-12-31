@@ -159,15 +159,13 @@ def scale(n):
 
     f, lat, t = threading.Thread(target=forker), [], time.time()
     f.start()
-    for i in range(3000):
+    for i in range(max(3000, n // 50)):  # enough to include a checkpoint
         a = time.time()
         with open(f"{m}/new-{i}", "wb") as o:
-            o.write(b"x" * 100)
+            o.write(b"new %d" % i)
             o.flush()
             os.fsync(o.fileno())
         lat.append(time.time() - a)
-        if time.time() - t > 240:
-            break
     over.set()
     f.join()
     lat.sort()
@@ -180,7 +178,7 @@ def scale(n):
     stop()
     say(f"first mount by a new daemon {fs('mount', 'big', m):.2f} s;", rss())
     verify(m)
-    assert os.path.exists(f"{m}/new-{len(lat) - 1}")
+    assert all(open(f"{m}/new-{i}", "rb").read() == b"new %d" % i for i in range(len(lat)))
     say("after the restart,", usable("again"))
     verify(f"{WORK}/again")
     fs("unmount", f"{WORK}/again")

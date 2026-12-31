@@ -89,9 +89,12 @@ command starts it; it exits after 30 idle minutes.
   earlier state. The kernel does not tell FUSE file systems about a global `sync`, so use
   `fsync` (or `sync FILE`), `fork` or `unmount` to be sure.
 - A daemon crash disconnects all mounts of that database. Mount again to continue.
-- If OceanSeek stays unreachable for a minute while changes are pending, the mount returns
-  `EIO` until it is mounted again.
-- Directory trees of mounted branches are kept in memory.
+- While OceanSeek restarts or is unreachable, mounts keep working from memory. `fsync`,
+  `unmount`, reads that are not cached and writes beyond a buffer of pending changes wait for
+  it. If it is still away after ten minutes, changes not yet saved are lost and the mount
+  returns `EIO` until it is mounted again. Other commands give up after about a minute.
+- Directory trees of mounted branches are kept in memory: about 1.5 KB per file, shared
+  between a branch and its forks.
 - Extended attributes are not stored, and reading does not update access times.
 - Without root, only the mounting user can access a mount.
 
@@ -112,3 +115,10 @@ tests of the challenge and:
 - forks taken while files are being written
 - journal replay through several generations, and children of dropped parents
 - 100 branches created and mounted concurrently
+
+`tests/stress.py` stops the database while files are being written, and works on large trees:
+
+```sh
+OUTAGE_CMD="docker compose restart observer" python3 tests/stress.py outage
+python3 tests/stress.py scale 1000000
+```
