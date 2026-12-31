@@ -89,7 +89,7 @@ impl Config {
 
 pub struct OceanSeek {
     config: Config,
-    /// Reserved for the log. It keeps the statement of a fork prepared.
+    /// Reserved for the log, so that a fork never waits for a connection.
     primary: Mutex<Option<Conn>>,
     idle: Mutex<Vec<Conn>>,
 }
@@ -160,11 +160,7 @@ impl OceanSeek {
         let mut slot = self.primary.lock().unwrap();
         let mut conn = match slot.take() {
             Some(conn) => conn,
-            None => {
-                let mut conn = self.connect().map_err(classify)?;
-                conn.prep(format!("{INSERT}(?,?,?,?)")).map_err(classify)?;
-                conn
-            }
+            None => self.connect().map_err(classify)?,
         };
         let result = f(&mut conn);
         if matches!(result, Ok(_) | Err(Error::MySqlError(_))) {
@@ -221,7 +217,6 @@ impl Store for OceanSeek {
             other => other,
         };
         let log = join(rows.map_err(classify)?);
-        conn.prep(format!("{INSERT}(?,?,?,?)")).map_err(classify)?;
         *self.primary.lock().unwrap() = Some(conn);
         Ok(log)
     }
@@ -231,6 +226,11 @@ impl Store for OceanSeek {
         rows.extend(parts(LOG, seq, record));
         self.with_primary(|c| {
             let bytes: usize = rows.iter().map(|r| r.3.len()).sum();
+            if !truncate && packs.is_empty() && record.len() <= 4096 {
+                // Such as a fork. A literal takes one round trip and no prepared statement.
+                let hex: String = record.iter().map(|b| format!("{b:02x}")).collect();
+                return c.query_drop(format!("{INSERT}({LOG},{seq},0,x'{hex}')"));
+            }
             if !truncate && bytes <= 2 * PART {
                 return insert(c, &rows);
             }
