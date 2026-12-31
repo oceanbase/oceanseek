@@ -99,7 +99,8 @@ background, at most every 30 seconds.
 - Changes through a writable shared memory mapping are part of a fork only after `msync` or
   `munmap`, since the kernel does not report them earlier.
 - Extended attributes and access times are not stored. File locks work within one mount.
-- Metadata of all workspaces is kept in memory. Content is cached up to `OCEANFS_CACHE_MB` (512).
+- Metadata of all workspaces is kept in memory. Content is cached up to an eighth
+  of the memory, or `OCEANFS_CACHE_MB`.
 - A pack is deleted when nothing in it is used. Partly used packs are not rewritten.
 - Without root, imported files belong to the importing user and only that user can enter the
   mount. Permission bits are stored but do not restrict that user, so a project imported from a

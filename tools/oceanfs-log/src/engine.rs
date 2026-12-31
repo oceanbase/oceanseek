@@ -197,8 +197,14 @@ struct Snapshot {
     moved: Vec<Moved>,
 }
 
-fn env_mb(key: &str, default: usize) -> usize {
-    std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default) * 1024 * 1024
+/// Compressed content to keep in memory: an eighth of the machine unless configured.
+fn cache_size() -> usize {
+    const MB: usize = 1024 * 1024;
+    if let Some(size) = std::env::var("OCEANFS_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
+        return size * MB;
+    }
+    let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+    (pages.max(0) as usize * size.max(0) as usize / 8).clamp(256 * MB, 4096 * MB)
 }
 
 impl Engine {
@@ -230,7 +236,7 @@ impl Engine {
             .map_err(|e| e.to_string())?;
         let engine = Arc::new(Engine {
             store,
-            packs: Cache::new(env_mb("OCEANFS_CACHE_MB", 512)),
+            packs: Cache::new(cache_size()),
             chunks: Cache::new(64 * 1024 * 1024),
             fetching: Mutex::default(),
             fetched: Condvar::new(),
