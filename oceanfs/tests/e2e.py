@@ -282,6 +282,30 @@ def cold_fork_chain(e):
 
 
 @test
+def changes_by_another_host(e):
+    """A daemon does not trust its memory: a second one may have changed the branches."""
+    e.load(files=20)
+    for b in "dropped", "edited", "replaced":
+        e.fork("main", b)
+    here, os.environ["OCEANFS_STATE_DIR"] = os.environ["OCEANFS_STATE_DIR"], tempfile.mkdtemp(prefix="ofs-state-")
+    try:
+        e.drop("dropped")
+        e.drop("replaced")
+        for b in "edited", "main":
+            p = e.mount(b)
+            put(f"{p}/by-the-other", b.encode())
+            e.umount(p)
+        e.fork("main", "replaced")
+        stop_daemon()
+    finally:
+        os.environ["OCEANFS_STATE_DIR"] = here
+    assert "no branch" in fs("mount", e.b("dropped"), e.path("mnt-dropped"), ok=False)
+    assert not os.path.ismount(e.path("mnt-dropped"))
+    assert get(e.mount("edited") + "/by-the-other") == b"edited"
+    assert get(e.mount("replaced") + "/by-the-other") == b"main"
+
+
+@test
 def drop_parent_keeps_child(e):
     want = e.load(files=60)
     e.fork("main", "child")

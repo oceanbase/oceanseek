@@ -113,6 +113,7 @@ tests of the challenge and:
 - `kill -9` of the daemon at random moments, and synced data afterwards
 - commands issued while a daemon is still exiting
 - forks taken while files are being written
+- branches changed or dropped by a second daemon, as on another host
 - journal replay through several generations, and children of dropped parents
 - 100 branches created and mounted concurrently
 
