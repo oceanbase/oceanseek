@@ -7,15 +7,15 @@ use crate::branch::Branch;
 use crate::db::{Cache, Db, Error, Res, DUPLICATE};
 use crate::fs::Fs;
 use crate::import::import;
+use crate::mount::{attach, detach, is_stale, source, SUBTYPE};
 use crate::tree::Tree;
-use fuser::{BackgroundSession, Config, MountOption, SessionACL};
+use fuser::{BackgroundSession, Config, MountOption, Session, SessionACL};
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CString, OsStr};
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -101,36 +101,6 @@ impl Drop for Claim<'_> {
 
 fn show(name: &[u8]) -> String {
     String::from_utf8_lossy(name).into_owned()
-}
-
-/// Detach a mountpoint with the system call, or with the helper when not root.
-fn umount(path: &Path, lazy: bool) -> std::io::Result<()> {
-    let c = CString::new(path.as_os_str().as_bytes())?;
-    if unsafe { libc::umount2(c.as_ptr(), if lazy { libc::MNT_DETACH } else { 0 }) } == 0 {
-        return Ok(());
-    }
-    let e = std::io::Error::last_os_error();
-    if e.raw_os_error() != Some(libc::EPERM) {
-        return Err(e);
-    }
-    let mut last = e;
-    for helper in ["fusermount3", "fusermount"] {
-        match Command::new(helper).arg(if lazy { "-uz" } else { "-u" }).arg(path).output() {
-            Ok(o) if o.status.success() => return Ok(()),
-            Ok(o) => return Err(std::io::Error::other(String::from_utf8_lossy(&o.stderr).trim().to_string())),
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
-}
-
-/// Whether the path is a mount whose daemon died.
-///
-/// `stat` may be answered from the kernel's cache, `statfs` always asks the daemon.
-fn is_stale(path: &Path) -> bool {
-    let Ok(c) = CString::new(path.as_os_str().as_bytes()) else { return false };
-    let mut s = unsafe { std::mem::zeroed() };
-    unsafe { libc::statfs(c.as_ptr(), &mut s) != 0 && *libc::__errno_location() == libc::ENOTCONN }
 }
 
 impl Daemon {
@@ -234,7 +204,7 @@ impl Daemon {
         }
         let info = self.db.info(name)?.ok_or_else(|| Error::from(format!("no branch '{}'", show(name))))?;
         if is_stale(path) {
-            umount(path, true)?;
+            detach(path, true)?;
         }
         std::fs::create_dir_all(path).map_err(|e| Error::from(format!("{}: {e}", path.display())))?;
         let path = path.canonicalize()?;
@@ -257,15 +227,21 @@ impl Daemon {
         };
         let mut config = Config::default();
         config.mount_options = vec![
-            MountOption::FSName(format!("oceanfs:{}", show(name))),
-            MountOption::Subtype("oceanfs".into()),
+            MountOption::FSName(source(&show(name))),
+            MountOption::Subtype(SUBTYPE.into()),
             MountOption::DefaultPermissions,
         ];
-        if unsafe { libc::geteuid() } == 0 {
-            config.acl = SessionACL::All;
-        }
         config.n_threads = Some(4);
-        let session = match fuser::spawn_mount(fs, &path, &config) {
+        let session = if unsafe { libc::geteuid() } == 0 {
+            config.acl = SessionACL::All;
+            fuser::spawn_mount(fs, &path, &config)
+        } else {
+            attach(&path, &show(name)).and_then(|fd| {
+                let session = Session::from_fd(fs, fd, SessionACL::Owner, config).and_then(Session::spawn);
+                session.inspect_err(|_| drop(detach(&path, true)))
+            })
+        };
+        let session = match session {
             Ok(s) => s,
             Err(e) => {
                 let _ = branch.stop();
@@ -286,7 +262,7 @@ impl Daemon {
         };
         let Some(name) = name else {
             if is_stale(path) {
-                umount(path, true)?;
+                detach(path, true)?;
                 return Ok(format!("removed stale mount {}\n", path.display()));
             }
             return Err(format!("'{}' is not mounted", show(target)).into());
@@ -294,7 +270,7 @@ impl Daemon {
         let _claim = self.claim(&name);
         let Some((_, path)) = self.live(&name) else { return Ok(String::new()) };
         // Detach first: a busy mount is reported and stays fully usable.
-        if let Err(e) = umount(&path, false) {
+        if let Err(e) = detach(&path, false) {
             return Err(format!("cannot unmount {}: {e}", path.display()).into());
         }
         let m = {
@@ -375,8 +351,8 @@ impl Daemon {
         let _ = self.left.wait_timeout_while(g, Duration::from_secs(10), |g| g.active > 0);
         let all = std::mem::take(&mut *self.mounts.lock().unwrap());
         for m in all {
-            if umount(&m.path, false).is_err() {
-                let _ = umount(&m.path, true);
+            if detach(&m.path, false).is_err() {
+                let _ = detach(&m.path, true);
             }
             if let Err(e) = m.branch.stop() {
                 eprintln!("branch '{}': {e}", show(&m.name));

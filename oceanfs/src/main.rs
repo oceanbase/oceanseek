@@ -5,6 +5,7 @@ mod daemon;
 mod db;
 mod fs;
 mod import;
+mod mount;
 mod tree;
 
 use std::ffi::OsString;
