@@ -55,6 +55,8 @@ pub trait Store: Send + Sync {
     fn get_pack(&self, id: u64) -> Result<Option<Vec<u8>>>;
     fn pack_ids(&self) -> Result<Vec<u64>>;
     fn delete_packs(&self, ids: &[u64]) -> Result<()>;
+    /// Rows and bytes of log records and of packs.
+    fn usage(&self) -> Result<[(u64, u64); 2]>;
     /// Open a spare connection ahead of use.
     fn warm(&self) {}
 }
@@ -268,6 +270,14 @@ impl Store for OceanSeek {
         Ok(())
     }
 
+    fn usage(&self) -> Result<[(u64, u64); 2]> {
+        let sum = |kind: u8| {
+            let sql = "SELECT COUNT(*), CAST(COALESCE(SUM(LENGTH(data)), 0) AS UNSIGNED) FROM ofs_store WHERE kind = ?";
+            self.with(|c| Ok(c.exec_first(sql, (kind,))?.unwrap_or((0, 0))))
+        };
+        Ok([sum(LOG)?, sum(PACK)?])
+    }
+
     fn warm(&self) {
         if let Ok(conn) = self.connect() {
             self.idle.lock().unwrap().push(conn);
@@ -330,6 +340,14 @@ impl Store for Memory {
 
     fn pack_ids(&self) -> Result<Vec<u64>> {
         Ok(self.packs.lock().unwrap().keys().copied().collect())
+    }
+
+    fn usage(&self) -> Result<[(u64, u64); 2]> {
+        let sum = |map: &Mutex<std::collections::BTreeMap<u64, Vec<u8>>>| {
+            let map = map.lock().unwrap();
+            (map.len() as u64, map.values().map(|v| v.len() as u64).sum())
+        };
+        Ok([sum(&self.log), sum(&self.packs)])
     }
 
     fn delete_packs(&self, ids: &[u64]) -> Result<()> {

@@ -185,6 +185,12 @@ impl Daemon {
             (b"list", 2) => self.list(args[1] == b"json"),
             (b"unmount", 3) => self.unmount(&path(1), args[2]),
             (b"drop", 2) => self.engine()?.drop_branch(text(1)?).map(|_| String::new()),
+            (b"usage", 1) => {
+                let engine = self.engine()?;
+                engine.flush()?;
+                let [log, packs] = engine.store.usage().map_err(|e| e.to_string())?;
+                Ok(format!("log\t{}\t{}\ncontent\t{}\t{}\n", log.0, log.1, packs.0, packs.1))
+            }
             (b"collect", 1) => {
                 let engine = self.engine()?;
                 engine.checkpoint()?;

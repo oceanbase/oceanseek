@@ -19,6 +19,7 @@ OceanFS: forkable workspaces stored in OceanSeek
   oceanfs list [--json]
   oceanfs unmount <mountpoint | workspace>
   oceanfs drop <workspace>
+  oceanfs usage      print rows and bytes stored for the log and for content
   oceanfs collect    compact the log and delete unused content now
   oceanfs stop       unmount everything and end the background process
 
@@ -63,6 +64,7 @@ fn run(args: &[OsString]) -> Result<String, String> {
             call(&[b"unmount", path.as_os_str().as_bytes(), args[1].as_bytes()])
         }
         ["drop", name] => call(&[b"drop", name.as_bytes()]),
+        ["usage"] => call(&[b"usage"]),
         ["collect"] => call(&[b"collect"]),
         ["stop"] => call(&[b"stop"]),
         ["daemon"] => daemon::run(config).map(|_| String::new()),
