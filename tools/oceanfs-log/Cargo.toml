@@ -1,0 +1,25 @@
+[package]
+name = "oceanfs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "A log-structured, forkable FUSE file system stored in OceanSeek"
+publish = false
+
+[dependencies]
+imbl = "6"
+libc = "0.2"
+lz4_flex = "0.11"
+mysql = { version = "26", default-features = false, features = ["minimal-rust"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+debug = "line-tables-only"
+
+[workspace]
