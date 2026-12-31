@@ -403,8 +403,9 @@ impl Volume {
                         }
                     },
                 };
+                // Stored content may end before the requested range begins.
                 let have = len.min(to).max(from);
-                if let Some(data) = data {
+                if let Some(data) = data.filter(|_| have > from) {
                     out.extend_from_slice(data.get(from..have).ok_or(EIO)?);
                 }
                 out.resize(out.len() + to - have, 0);

@@ -164,7 +164,10 @@ impl Daemon {
     /// Create mounts ahead of time, as far as this system allows.
     fn prepare(&self) {
         while mount::privileged() && self.prepared.lock().unwrap().len() < PREPARED {
-            let Ok(mut device) = mount::prepare() else { return };
+            let mut device = match mount::prepare() {
+                Ok(device) => device,
+                Err(e) => return eprintln!("oceanfs: mounts are created on request: {e}"),
+            };
             let Ok(fd) = device.fd.try_clone() else { return };
             let ready = Prepared {
                 mount: Mount::serve(fd),

@@ -119,6 +119,11 @@ impl Disk {
             out.extend(self.read_at(node, out.len() as u64, 128 * 1024)?);
         }
         assert!(self.read_at(node, size, 4096)?.is_empty());
+        // The kernel may also ask for a part that starts anywhere.
+        for offset in (0..size).step_by(12_288) {
+            let end = size.min(offset + 4096);
+            assert_eq!(self.read_at(node, offset, 4096)?, out[offset as usize..end as usize]);
+        }
         Ok(out)
     }
 

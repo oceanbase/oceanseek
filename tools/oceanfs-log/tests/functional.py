@@ -363,6 +363,8 @@ def random_operations(c):
     rng = random.Random(int(os.environ.get("SEED", "1")))
     local = c.path("local")
     shutil.copytree(c.work, local, symlinks=True)
+    # The project comes from read-only directories. A local directory enforces that.
+    os.chmod(local, 0o755)
     for round_ in range(4):
         for _ in range(500):
             kind, a, b = rng.randrange(8), f"r{rng.randrange(30)}", f"r{rng.randrange(30)}"
