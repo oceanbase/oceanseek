@@ -83,8 +83,9 @@ failed import leaves only unreferenced packs, which garbage collection removes.
 **Durability.** A write is acknowledged when it is in the daemon's memory, and committed within
 milliseconds. `fsync`, `fork` and `unmount` wait for the commit. A crash can lose the last moments
 of writes without `fsync`, as on a local file system, but always leaves a state that existed.
-Lost connections are handled by repeating the commit, and the log sequence number shows whether an
-earlier attempt succeeded.
+While OceanSeek is unreachable, mounts keep working from memory up to a limit of unsaved changes,
+and the commit is repeated. Its sequence number shows whether an earlier attempt succeeded.
+Commands and `fsync` report an error after a minute.
 
 **Space.** When the log has grown to a multiple of its useful size, it is replaced by a checkpoint
 that stores related workspaces as differences. Packs that no workspace uses are deleted in the

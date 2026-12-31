@@ -29,6 +29,8 @@ const GATHER: Duration = Duration::from_millis(10);
 pub const DIRTY_LIMIT: usize = 64 * 1024 * 1024;
 /// How long a command or `fsync` waits while OceanSeek is unreachable.
 pub const PATIENCE: Duration = Duration::from_secs(60);
+/// How long a commit is repeated before the changes are given up.
+const COMMIT_LIMIT: Duration = Duration::from_secs(3600);
 const LOG_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
@@ -555,18 +557,15 @@ impl Engine {
     }
 
     /// Repeat `f` with growing pauses until the server answers. `f` learns whether an earlier
-    /// attempt may have succeeded.
-    fn retry<T>(
-        &self,
-        limit: Option<Duration>,
-        mut f: impl FnMut(bool) -> Result<T, StoreError>,
-    ) -> Result<T, StoreError> {
+    /// attempt may have succeeded. A server that is starting may reject requests for a while, for
+    /// example because it does not know the database yet, so rejections are repeated as well.
+    fn retry<T>(&self, limit: Duration, mut f: impl FnMut(bool) -> Result<T, StoreError>) -> Result<T, StoreError> {
         let mut pause = Duration::from_millis(5);
         let mut repeated = false;
         let start = Instant::now();
         loop {
             match f(repeated) {
-                Err(StoreError::Unavailable(e)) if limit.is_none_or(|limit| start.elapsed() < limit) => {
+                Err(StoreError::Unavailable(e) | StoreError::Rejected(e)) if start.elapsed() < limit => {
                     eprintln!("oceanfs: {e}; trying again");
                     std::thread::sleep(pause);
                     pause = (pause * 2).min(Duration::from_secs(1));
@@ -585,13 +584,13 @@ impl Engine {
                     let size = packs.len().div_ceil(4);
                     let tasks: Vec<_> = packs
                         .chunks(size)
-                        .map(|part| scope.spawn(|| part.iter().try_for_each(|p| self.put_pack(p, None))))
+                        .map(|part| scope.spawn(|| part.iter().try_for_each(|p| self.put_pack(p, COMMIT_LIMIT))))
                         .collect();
                     tasks.into_iter().try_for_each(|t| t.join().expect("upload thread does not panic"))
                 })?;
             }
             let with = if inline { packs } else { &[] };
-            self.retry(None, |repeated| match self.store.append(seq, record, with, truncate) {
+            self.retry(COMMIT_LIMIT, |repeated| match self.store.append(seq, record, with, truncate) {
                 Err(StoreError::Conflict) if repeated => match self.store.read_record(seq)? {
                     Some(found) if found == record => Ok(()),
                     _ => Err(StoreError::Conflict),
@@ -609,7 +608,7 @@ impl Engine {
     }
 
     /// Store one pack. Identifiers are unique, so a conflict means an earlier try succeeded.
-    pub fn put_pack(&self, pack: &Pack, limit: Option<Duration>) -> Result<(), StoreError> {
+    pub fn put_pack(&self, pack: &Pack, limit: Duration) -> Result<(), StoreError> {
         self.retry(limit, |repeated| match self.store.put_packs(std::slice::from_ref(pack)) {
             Err(StoreError::Conflict) if repeated => Ok(()),
             other => other,
@@ -637,7 +636,7 @@ impl Engine {
         let deadline = Instant::now() + PATIENCE;
         let result = loop {
             match self.store.get_pack(id) {
-                Err(StoreError::Unavailable(_)) if Instant::now() < deadline => {
+                Err(StoreError::Unavailable(_) | StoreError::Rejected(_)) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(100))
                 }
                 other => break other,

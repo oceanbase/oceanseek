@@ -16,11 +16,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
 
 use imbl::OrdMap;
 
-use crate::engine::{Engine, PackIds, Packer};
+use crate::engine::{Engine, PackIds, Packer, PATIENCE};
 use crate::store::Pack;
 use crate::tree::*;
 
@@ -105,7 +104,7 @@ impl Import {
                     if failure.lock().unwrap().is_some() {
                         continue;
                     }
-                    match engine.put_pack(&pack, Some(Duration::from_secs(120))) {
+                    match engine.put_pack(&pack, PATIENCE) {
                         Ok(()) => engine.remember(pack.0, pack.1),
                         Err(e) => {
                             self.scan.fail(e.to_string());

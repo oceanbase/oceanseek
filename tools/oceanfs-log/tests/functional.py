@@ -402,6 +402,48 @@ def random_operations(c):
         assert manifest(c.work) == manifest(local), f"round {round_} after mounting again"
 
 
+def database_outage(c):
+    """Writers continue while the database is away, and nothing is lost."""
+    command = os.environ.get("OUTAGE_COMMAND")
+    if not command:
+        return print("    skipped, OUTAGE_COMMAND is not set")
+    done = threading.Event()
+    written = [{} for _ in range(4)]
+    longest = [0.0] * 4
+
+    def writer(n):
+        rng = random.Random(n)
+        while not done.is_set():
+            name, data = f"w{n}-{rng.randrange(300)}", rng.randbytes(rng.randrange(20_000))
+            start = time.time()
+            write(f"{c.work}/{name}", data)
+            longest[n] = max(longest[n], time.time() - start)
+            written[n][name] = data
+            time.sleep(0.005)
+
+    threads = [threading.Thread(target=writer, args=(n,)) for n in range(4)]
+    [t.start() for t in threads]
+    time.sleep(3)
+    start = time.time()
+    subprocess.run(command, shell=True, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    after = f"after-{c.main}"
+    while subprocess.run([BIN, "fork", c.main, after], capture_output=True).returncode and after not in status():
+        assert time.time() - start < 300, "no fork succeeds after the outage"
+        time.sleep(1)
+    c.names.append(after)
+    print(f"    first fork {time.time() - start:.1f} s after the outage began")
+    time.sleep(3)
+    done.set()
+    [t.join() for t in threads]
+    assert all(written), "every writer kept working"
+    expected = {name: data for part in written for name, data in part.items()}
+    print(f"    {len(expected)} files, longest write {max(longest):.2f} s")
+    c.unmount(c.work)
+    run("stop")
+    again = c.mount(c.main, "again")
+    assert {n: read(f"{again}/{n}") for n in os.listdir(again) if n.startswith("w")} == expected
+
+
 def git_workflow(c):
     if not shutil.which("git"):
         return
@@ -414,6 +456,7 @@ def git_workflow(c):
 CHALLENGE = [import_integrity, persistence, binary_overwrite, empty_files, initial_fork_state]
 CHALLENGE += [changes_before_the_fork, snapshot_timing, branch_isolation, original_isolation, branch_lifecycle]
 FURTHER = [posix_details, crash_keeps_synced_data, fork_during_writes, hundred_agents, random_operations, git_workflow]
+FURTHER += [database_outage]
 
 
 def main():
