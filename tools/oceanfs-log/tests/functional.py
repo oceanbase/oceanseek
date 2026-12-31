@@ -313,6 +313,30 @@ def crash_keeps_synced_data(c):
     assert manifest(c.work) == c.manifest
 
 
+def commands_while_stopping(c):
+    """Commands issued around the end of a daemon wait for the next one."""
+    for _ in range(20):
+        run("stop")
+        assert c.main in status()
+    errors = []
+
+    def ask():
+        for _ in range(30):
+            try:
+                assert c.main in status()
+            except AssertionError as e:
+                errors.append(e)
+
+    threads = [threading.Thread(target=ask) for _ in range(4)]
+    [t.start() for t in threads]
+    for _ in range(20):
+        run("stop")
+        time.sleep(0.02)
+    [t.join() for t in threads]
+    assert not errors, errors[0]
+    assert manifest(c.mount(c.main, "again")) == c.manifest
+
+
 def fork_during_writes(c):
     """A fork taken while a sequence is written holds a prefix of that sequence."""
     done = threading.Event()
@@ -455,8 +479,8 @@ def git_workflow(c):
 
 CHALLENGE = [import_integrity, persistence, binary_overwrite, empty_files, initial_fork_state]
 CHALLENGE += [changes_before_the_fork, snapshot_timing, branch_isolation, original_isolation, branch_lifecycle]
-FURTHER = [posix_details, crash_keeps_synced_data, fork_during_writes, hundred_agents, random_operations, git_workflow]
-FURTHER += [database_outage]
+FURTHER = [posix_details, crash_keeps_synced_data, commands_while_stopping, fork_during_writes]
+FURTHER += [hundred_agents, random_operations, git_workflow, database_outage]
 
 
 def main():

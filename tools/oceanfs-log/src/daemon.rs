@@ -10,7 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::client::{self, Reply};
@@ -125,6 +125,9 @@ pub struct Daemon {
     mounts: Mutex<HashMap<PathBuf, Arc<Mount>>>,
     prepared: Mutex<Vec<Prepared>>,
     last_command: Mutex<Instant>,
+    listener: OnceLock<UnixListener>,
+    /// Threads that wait for a request, and threads that handle one.
+    waiting: AtomicUsize,
     active: AtomicUsize,
     stopping: AtomicBool,
 }
@@ -140,6 +143,8 @@ impl Daemon {
             mounts: Mutex::default(),
             prepared: Mutex::default(),
             last_command: Mutex::new(Instant::now()),
+            listener: OnceLock::new(),
+            waiting: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
             stopping: AtomicBool::new(false),
         })
@@ -378,6 +383,7 @@ impl Daemon {
             let idle = self.last_command.lock().unwrap().elapsed();
             if idle > IDLE_EXIT && !self.has_mounts() && self.active.load(Ordering::SeqCst) == 0 {
                 let _ = self.shut_down();
+                self.close(0);
                 std::process::exit(0);
             }
             let due = collected.is_none_or(|t| t.elapsed() > COLLECT_EVERY);
@@ -392,19 +398,19 @@ impl Daemon {
         }
     }
 
-    /// Handle one request.
-    fn converse(self: &Arc<Daemon>, mut stream: UnixStream) {
+    /// Handle one request. Returns whether a prepared mount may have been used.
+    fn converse(self: &Arc<Daemon>, mut stream: UnixStream) -> bool {
         let mut request = Vec::new();
         let mut length = [0u8; 4];
         let received = client::is_trusted(&stream)
             && stream.read_exact(&mut length).is_ok()
             && (&stream).take(u32::from_le_bytes(length).into()).read_to_end(&mut request).is_ok();
         if !received {
-            return;
+            return false;
         }
         if self.stopping.load(Ordering::SeqCst) {
             let _ = stream.write_all(&client::encode(&Reply::Again));
-            return;
+            return false;
         }
         let args: Vec<&[u8]> = request.split(|b| *b == 0).collect();
         let is_stop = args[0] == b"stop";
@@ -419,15 +425,69 @@ impl Daemon {
             Err(_) if useless && matches!(self.opened(), Some(Ok(_))) => Reply::Again,
             Err(text) => Reply::Failed(text),
         };
+        if is_stop || useless {
+            self.close(1);
+        }
         let _ = stream.write_all(&client::encode(&reply));
         if is_stop || useless {
             std::process::exit(0);
         }
-        // Refill after the caller has had time to use the mount.
-        if args[0] == b"mount" {
-            std::thread::sleep(Duration::from_millis(100));
-            self.prepare();
+        args[0] == b"mount"
+    }
+
+    /// Refuse new connections and wait until every accepted one has its answer. A command that
+    /// comes later finds no daemon and starts a new one. `own` counts the calling thread.
+    fn close(&self, own: usize) {
+        self.stopping.store(true, Ordering::SeqCst);
+        if let Some(listener) = self.listener.get() {
+            unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
         }
+        // Only Linux wakes waiting threads.
+        let limit = Duration::from_millis(if cfg!(target_os = "linux") { 5000 } else { 50 });
+        let start = Instant::now();
+        let busy = || self.waiting.load(Ordering::SeqCst) > 0 || self.active.load(Ordering::SeqCst) > own;
+        while busy() && start.elapsed() < limit {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+}
+
+impl Daemon {
+    /// Serve requests on this thread. Another thread is always ready for the next request, so
+    /// that no request waits for a thread to start.
+    fn accept(self: Arc<Daemon>) {
+        const SPARE: usize = 3;
+        let listener = self.listener.get().expect("set before the first thread starts");
+        while self.waiting.fetch_add(1, Ordering::SeqCst) < SPARE {
+            let accepted = listener.accept();
+            self.active.fetch_add(1, Ordering::SeqCst);
+            let left = self.waiting.fetch_sub(1, Ordering::SeqCst) - 1;
+            let used = match accepted {
+                Ok((stream, _)) => {
+                    if left == 0 {
+                        let daemon = self.clone();
+                        std::thread::spawn(move || daemon.accept());
+                    }
+                    self.converse(stream)
+                }
+                Err(_) if self.stopping.load(Ordering::SeqCst) => {
+                    self.active.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
+                // For example, too many open files. It may pass.
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    false
+                }
+            };
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            if used {
+                // Refill after the caller has had time to use the mount.
+                std::thread::sleep(Duration::from_millis(100));
+                self.prepare();
+            }
+        }
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -444,48 +504,40 @@ fn stop_on_signals(daemon: Arc<Daemon>) {
         let mut signal = 0;
         unsafe { libc::sigwait(&set, &mut signal) };
         let _ = daemon.shut_down();
+        daemon.close(0);
         std::process::exit(0);
     });
 }
 
+/// Take over the socket. Returns nothing if another daemon serves this database already.
+fn listen(config: &Config) -> Option<UnixListener> {
+    let start = Instant::now();
+    loop {
+        match client::listen(config) {
+            Ok(listener) => return Some(listener),
+            // A daemon that is just exiting keeps the name but refuses connections.
+            Err(_) if client::is_served(config) || start.elapsed() > Duration::from_secs(10) => return None,
+            Err(_) => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
 /// Serve until told to stop. Returns early if another daemon already serves this database.
 pub fn run(config: Config) -> Result<(), String> {
-    let Ok(listener) = client::listen(&config) else { return Ok(()) };
+    let Some(listener) = listen(&config) else { return Ok(()) };
     let daemon = Daemon::new(Arc::new(OceanSeek::new(config)));
+    let _ = daemon.listener.set(listener);
     stop_on_signals(daemon.clone());
     let (opener, preparer, maintainer) = (daemon.clone(), daemon.clone(), daemon.clone());
     std::thread::spawn(move || opener.open());
     std::thread::spawn(move || preparer.prepare());
     std::thread::spawn(move || maintainer.maintain());
-    let listener = Arc::new(listener);
     for _ in 0..2 {
-        let (daemon, listener) = (daemon.clone(), listener.clone());
-        std::thread::spawn(move || accept(&daemon, &listener));
+        let daemon = daemon.clone();
+        std::thread::spawn(move || daemon.accept());
     }
+    // The process ends through `exit`.
     loop {
         std::thread::park();
-    }
-}
-
-/// Serve requests on this thread. Another thread is always ready for the next request, so that
-/// no request waits for a thread to start.
-fn accept(daemon: &Arc<Daemon>, listener: &Arc<UnixListener>) {
-    static WAITING: AtomicUsize = AtomicUsize::new(0);
-    const SPARE: usize = 3;
-    loop {
-        WAITING.fetch_add(1, Ordering::SeqCst);
-        let accepted = listener.accept();
-        let left = WAITING.fetch_sub(1, Ordering::SeqCst) - 1;
-        let Ok((stream, _)) = accepted else { std::process::exit(1) };
-        daemon.active.fetch_add(1, Ordering::SeqCst);
-        if left == 0 {
-            let (daemon, listener) = (daemon.clone(), listener.clone());
-            std::thread::spawn(move || accept(&daemon, &listener));
-        }
-        daemon.converse(stream);
-        daemon.active.fetch_sub(1, Ordering::SeqCst);
-        if WAITING.load(Ordering::SeqCst) >= SPARE {
-            return;
-        }
     }
 }

@@ -100,6 +100,11 @@ mod socket {
 
 pub use socket::{is_trusted, listen};
 
+/// Whether a daemon accepts requests for this database.
+pub fn is_served(config: &Config) -> bool {
+    socket::connect(config).is_ok()
+}
+
 fn log_file() -> Stdio {
     let path = std::env::var_os("OCEANFS_LOG").map(std::path::PathBuf::from).or_else(|| {
         let state = std::env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from);
