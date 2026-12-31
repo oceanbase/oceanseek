@@ -1,0 +1,18 @@
+[package]
+name = "oceanfs"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "A forkable file system backed by OceanSeek"
+
+[dependencies]
+fuser = { version = "0.23", default-features = false }
+imbl = "7"
+libc = "0.2"
+lz4_flex = "1"
+mysql = { version = "28", default-features = false, features = ["minimal-rust"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
