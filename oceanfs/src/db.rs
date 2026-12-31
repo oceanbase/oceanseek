@@ -1,0 +1,535 @@
+//! OceanSeek access: connection pool, schema and the few statements OceanFS needs.
+
+use crate::tree::{pack, unpack, ObjRef, Tree};
+use mysql::prelude::Queryable;
+use mysql::{Conn, OptsBuilder};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct Error {
+    pub msg: String,
+    /// Server error code, or 0.
+    pub code: u16,
+    /// The statement may succeed if repeated on a new connection.
+    transient: bool,
+}
+
+pub type Res<T> = Result<T, Error>;
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl From<String> for Error {
+    fn from(msg: String) -> Self {
+        Error { msg, code: 0, transient: false }
+    }
+}
+
+impl From<&str> for Error {
+    fn from(msg: &str) -> Self {
+        msg.to_string().into()
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        e.to_string().into()
+    }
+}
+
+impl From<mysql::Error> for Error {
+    fn from(e: mysql::Error) -> Self {
+        let msg = format!("OceanSeek: {e}");
+        match e {
+            // Deadlock, lock wait, statement timeout, leader change, rolled-back transaction.
+            mysql::Error::MySqlError(s) => {
+                let transient = matches!(s.code, 1205 | 1213 | 4012 | 4038 | 6002);
+                Error { msg, code: s.code, transient }
+            }
+            mysql::Error::IoError(_) | mysql::Error::CodecError(_) | mysql::Error::DriverError(_) => {
+                Error { msg, code: 0, transient: true }
+            }
+            _ => msg.into(),
+        }
+    }
+}
+
+pub const DUPLICATE: u16 = 1062;
+/// The journal row to fork from has been compacted away: look at the source again.
+const MOVED: u16 = 1;
+const UNKNOWN_DATABASE: u16 = 1049;
+
+const SCHEMA: [&str; 3] = [
+    "CREATE TABLE IF NOT EXISTS ofs_branch (
+        id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        name VARBINARY(255) NULL,
+        parent BIGINT NOT NULL DEFAULT 0,
+        fork_seq BIGINT NOT NULL DEFAULT 0,
+        created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY ofs_branch_name (name))",
+    "CREATE TABLE IF NOT EXISTS ofs_journal (
+        branch BIGINT NOT NULL,
+        seq BIGINT NOT NULL,
+        ckpt TINYINT NOT NULL,
+        data LONGBLOB NOT NULL,
+        PRIMARY KEY (branch, seq))",
+    "CREATE TABLE IF NOT EXISTS ofs_object (
+        branch BIGINT NOT NULL,
+        id BIGINT NOT NULL,
+        seq BIGINT NOT NULL,
+        data LONGBLOB NOT NULL,
+        PRIMARY KEY (branch, id))",
+];
+
+#[derive(Clone, Debug)]
+pub struct Info {
+    pub id: u64,
+    pub parent: u64,
+    pub fork_seq: u64,
+    /// Last committed journal row, 0 if the branch has none of its own.
+    pub seq: u64,
+    pub max_obj: u64,
+}
+
+pub struct Db {
+    opts: OptsBuilder,
+    database: String,
+    pool: Mutex<Vec<Conn>>,
+    ready: Mutex<bool>,
+    retry: Duration,
+}
+
+pub fn hex(b: &[u8]) -> String {
+    use std::fmt::Write;
+    b.iter().fold(String::from("X'"), |mut s, x| {
+        let _ = write!(s, "{x:02x}");
+        s
+    }) + "'"
+}
+
+impl Db {
+    pub fn new(host: &str, port: u16, user: &str, pass: &str, database: &str) -> Db {
+        let opts = OptsBuilder::new()
+            .ip_or_hostname(Some(host))
+            .tcp_port(port)
+            .user(Some(user))
+            .pass(Some(pass))
+            .prefer_socket(false)
+            .max_allowed_packet(Some(16 << 20))
+            .tcp_connect_timeout(Some(Duration::from_secs(10)))
+            .read_timeout(Some(Duration::from_secs(120)));
+        Db {
+            opts,
+            database: database.into(),
+            pool: Mutex::new(Vec::new()),
+            ready: Mutex::new(false),
+            retry: Duration::from_secs(60),
+        }
+    }
+
+    fn connect(&self) -> Res<Conn> {
+        Ok(Conn::new(self.opts.clone().db_name(Some(&self.database)))?)
+    }
+
+    /// Create the database and tables on first use.
+    pub fn ensure_schema(&self) -> Res<()> {
+        let mut ready = self.ready.lock().unwrap();
+        if *ready {
+            return Ok(());
+        }
+        let mut conn = match self.connect() {
+            // An evaluator may hand us an existing database without CREATE privileges on
+            // others, so only create it when it is really missing.
+            Err(e) if e.code == UNKNOWN_DATABASE => {
+                let mut c = Conn::new(self.opts.clone())?;
+                c.query_drop(format!("CREATE DATABASE IF NOT EXISTS `{}`", self.database.replace('`', "``")))?;
+                self.connect()?
+            }
+            other => other?,
+        };
+        let have: Vec<String> = conn.query("SHOW TABLES LIKE 'ofs\\_%'")?;
+        if have.len() < SCHEMA.len() {
+            for sql in SCHEMA {
+                conn.query_drop(sql)?;
+            }
+        }
+        self.pool.lock().unwrap().push(conn);
+        *ready = true;
+        Ok(())
+    }
+
+    /// Open connections ahead of use: a handshake costs far more than a commit.
+    pub fn warm(self: &Arc<Self>, n: usize) {
+        for _ in self.pool.lock().unwrap().len()..n {
+            let db = self.clone();
+            std::thread::spawn(move || {
+                if let Ok(c) = db.connect() {
+                    db.pool.lock().unwrap().push(c);
+                }
+            });
+        }
+    }
+
+    /// Run `f` on a pooled connection, repeating it on transient failures.
+    /// `f` must be safe to repeat even if an earlier attempt did commit.
+    pub fn run<T>(&self, mut f: impl FnMut(&mut Conn) -> Res<T>) -> Res<T> {
+        let started = Instant::now();
+        let mut delay = Duration::from_millis(5);
+        loop {
+            let pooled = self.pool.lock().unwrap().pop();
+            let r = match pooled {
+                Some(c) => Ok(c),
+                None => self.connect(),
+            }
+            .and_then(|mut c| {
+                let r = f(&mut c);
+                match &r {
+                    Err(e) if e.transient => {} // drop the connection with its open transaction
+                    _ => self.pool.lock().unwrap().push(c),
+                }
+                r
+            });
+            match r {
+                Err(e) if e.transient && started.elapsed() < self.retry => {
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(Duration::from_secs(1));
+                }
+                r => return r,
+            }
+        }
+    }
+
+    pub fn info(&self, name: &[u8]) -> Res<Option<Info>> {
+        self.info_where(&format!("name = {}", hex(name)))
+    }
+
+    fn info_where(&self, cond: &str) -> Res<Option<Info>> {
+        let sql = format!(
+            "SELECT b.id, b.parent, b.fork_seq,
+                (SELECT COALESCE(MAX(seq), 0) FROM ofs_journal j WHERE j.branch = b.id),
+                (SELECT COALESCE(MAX(id), 0) FROM ofs_object o WHERE o.branch = b.id)
+             FROM ofs_branch b WHERE b.{cond}"
+        );
+        self.run(|c| {
+            let row: Option<(u64, u64, u64, u64, u64)> = c.query_first(&sql)?;
+            Ok(row.map(|(id, parent, fork_seq, seq, max_obj)| Info { id, parent, fork_seq, seq, max_obj }))
+        })
+    }
+
+    /// `(name, parent name)` of every visible branch.
+    pub fn list(&self) -> Res<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+        self.run(|c| {
+            Ok(c.query(
+                "SELECT b.name, p.name FROM ofs_branch b LEFT JOIN ofs_branch p ON p.id = b.parent
+                 WHERE b.name IS NOT NULL ORDER BY b.id",
+            )?)
+        })
+    }
+
+    /// Reserve an id for a branch that stays invisible until it is named.
+    pub fn new_branch(&self) -> Res<u64> {
+        self.run(|c| {
+            c.query_drop("INSERT INTO ofs_branch (name) VALUES (NULL)")?;
+            Ok(c.last_insert_id())
+        })
+    }
+
+    /// Record `src` as of journal row `seq` under a new name.
+    ///
+    /// The row lock orders this against compaction and drop, so the rows and objects
+    /// the child depends on cannot be reclaimed concurrently. If they already were, this
+    /// fails with `MOVED`. One round trip.
+    pub fn fork(&self, src: u64, seq: u64, name: &[u8]) -> Res<u64> {
+        let name = hex(name);
+        let sql = format!(
+            "BEGIN; SELECT id FROM ofs_branch WHERE id = {src} FOR UPDATE;
+             INSERT INTO ofs_branch (name, parent, fork_seq)
+                SELECT {name}, id, {seq} FROM ofs_branch WHERE id = {src} AND name IS NOT NULL
+                AND ({seq} = 0 OR EXISTS (SELECT 1 FROM ofs_journal WHERE branch = {src} AND seq = {seq}));
+             COMMIT"
+        );
+        let mut retried = false;
+        self.run(|c| {
+            let r = (|| -> Res<u64> {
+                let mut res = c.query_iter(&sql)?;
+                let (mut n, mut id) = (0, 0);
+                while let Some(set) = res.iter() {
+                    n += 1;
+                    if n == 3 && set.affected_rows() > 0 {
+                        id = set.last_insert_id().unwrap_or(0);
+                    }
+                    for row in set {
+                        row?;
+                    }
+                }
+                Ok(id)
+            })();
+            let r = match r {
+                Err(e) if e.transient => {
+                    retried = true;
+                    return Err(e);
+                }
+                Err(e) => {
+                    c.query_drop("ROLLBACK")?;
+                    Err(e)
+                }
+                r => r,
+            };
+            // The id is missing if the source is gone; the name is taken if an earlier
+            // attempt committed but its reply was lost.
+            match r {
+                Ok(id) if id > 0 => Ok(id),
+                Err(e) if !(retried && e.code == DUPLICATE) => Err(e),
+                _ => {
+                    let sql = format!(
+                        "SELECT id FROM ofs_branch WHERE name = {name} AND parent = {src} AND fork_seq = {seq}"
+                    );
+                    let id: Option<u64> = c.query_first(sql)?;
+                    let moved = Error { msg: "the source branch changed".into(), code: MOVED, transient: false };
+                    id.ok_or(moved)
+                }
+            }
+        })
+    }
+
+    /// Insert a row that only this process may own. A duplicate is accepted if it holds
+    /// the same bytes (an earlier attempt whose reply was lost) and is otherwise proof
+    /// that another writer has the branch.
+    fn insert_owned(c: &mut Conn, table: &str, key: &str, branch: u64, k: u64, extra: u64, data: &[u8]) -> Res<()> {
+        let col = if table == "ofs_journal" { "ckpt" } else { "seq" };
+        let sql = format!("INSERT INTO {table} (branch, {key}, {col}, data) VALUES (?, ?, ?, ?)");
+        match c.exec_drop(sql, (branch, k, extra, data)).map_err(Error::from) {
+            Err(e) if e.code == DUPLICATE => {
+                let sql = format!("SELECT data FROM {table} WHERE branch = ? AND {key} = ?");
+                let old: Option<Vec<u8>> = c.exec_first(sql, (branch, k))?;
+                match old.as_deref() == Some(data) {
+                    true => Ok(()),
+                    false => Err("another OceanFS process is writing to this branch".into()),
+                }
+            }
+            r => r,
+        }
+    }
+
+    pub fn put_object(&self, branch: u64, id: u64, seq: u64, stored: &[u8]) -> Res<()> {
+        self.run(|c| Self::insert_owned(c, "ofs_object", "id", branch, id, seq, stored))
+    }
+
+    /// Atomically append journal rows after `seq`, with small objects they refer to.
+    pub fn commit(&self, branch: u64, seq: u64, objects: &[(u64, Vec<u8>)], rows: &[Vec<u8>]) -> Res<()> {
+        let rows: Vec<Vec<u8>> = rows.iter().map(|r| pack(r)).collect();
+        self.tx(|c| {
+            for (id, data) in objects {
+                Self::insert_owned(c, "ofs_object", "id", branch, *id, seq + 1, data)?;
+            }
+            for (i, r) in rows.iter().enumerate() {
+                Self::insert_owned(c, "ofs_journal", "seq", branch, seq + 1 + i as u64, 0, r)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn tx<T>(&self, mut f: impl FnMut(&mut Conn) -> Res<T>) -> Res<T> {
+        self.run(|c| {
+            c.query_drop("BEGIN")?;
+            match f(c) {
+                Ok(v) => {
+                    c.query_drop("COMMIT")?;
+                    Ok(v)
+                }
+                Err(e) => {
+                    if !e.transient {
+                        c.query_drop("ROLLBACK")?;
+                    }
+                    Err(e)
+                }
+            }
+        })
+    }
+
+    /// Write a complete image after `seq` and, if `name` is given, make the branch visible.
+    pub fn publish(&self, branch: u64, rows: &[Vec<u8>], name: &[u8]) -> Res<()> {
+        let rows: Vec<Vec<u8>> = rows.iter().map(|r| pack(r)).collect();
+        let sql = format!("UPDATE ofs_branch SET name = {} WHERE id = {branch}", hex(name));
+        self.tx(|c| {
+            for (i, r) in rows.iter().enumerate() {
+                Self::insert_owned(c, "ofs_journal", "seq", branch, 1 + i as u64, (i == 0) as u64, r)?;
+            }
+            Ok(c.query_drop(&sql)?)
+        })
+    }
+
+    /// Replace the journal by a checkpoint and delete objects nothing refers to.
+    /// Everything a child forked from is kept. Returns the new last row.
+    pub fn compact(&self, branch: u64, seq: u64, rows: &[Vec<u8>], live: &HashSet<u64>) -> Res<u64> {
+        let rows: Vec<Vec<u8>> = rows.iter().map(|r| pack(r)).collect();
+        self.tx(|c| {
+            c.query_drop(format!("SELECT id FROM ofs_branch WHERE id = {branch} FOR UPDATE"))?;
+            let keep: Option<u64> =
+                c.query_first(format!("SELECT COALESCE(MAX(fork_seq), 0) FROM ofs_branch WHERE parent = {branch}"))?;
+            let keep = keep.unwrap_or(0);
+            for (i, r) in rows.iter().enumerate() {
+                Self::insert_owned(c, "ofs_journal", "seq", branch, seq + 1 + i as u64, (i == 0) as u64, r)?;
+            }
+            c.query_drop(format!("DELETE FROM ofs_journal WHERE branch = {branch} AND seq > {keep} AND seq <= {seq}"))?;
+            let ids: Vec<u64> =
+                c.query(format!("SELECT id FROM ofs_object WHERE branch = {branch} AND seq > {keep}"))?;
+            let dead: Vec<String> = ids.iter().filter(|i| !live.contains(i)).map(u64::to_string).collect();
+            for part in dead.chunks(500) {
+                c.query_drop(format!("DELETE FROM ofs_object WHERE branch = {branch} AND id IN ({})", part.join(",")))?;
+            }
+            Ok(seq + rows.len() as u64)
+        })
+    }
+
+    /// Hide a branch. Its storage is reclaimed by `reap`.
+    pub fn hide(&self, name: &[u8]) -> Res<bool> {
+        let sql = format!("UPDATE ofs_branch SET name = NULL, created = '2000-01-01' WHERE name = {}", hex(name));
+        self.run(|c| {
+            c.query_drop(&sql)?;
+            Ok(c.affected_rows() > 0)
+        })
+    }
+
+    /// Delete hidden branches without children, including imports abandoned long ago.
+    pub fn reap(&self) -> Res<()> {
+        loop {
+            let ids: Vec<u64> = self.run(|c| {
+                Ok(c.query(
+                    "SELECT b.id FROM ofs_branch b LEFT JOIN ofs_branch k ON k.parent = b.id
+                     WHERE b.name IS NULL AND k.id IS NULL AND b.created < NOW() - INTERVAL 1 DAY",
+                )?)
+            })?;
+            if ids.is_empty() {
+                return Ok(());
+            }
+            for id in ids {
+                self.erase(id)?;
+            }
+        }
+    }
+
+    pub fn erase(&self, id: u64) -> Res<()> {
+        for table in ["ofs_object", "ofs_journal"] {
+            let sql = format!("DELETE FROM {table} WHERE branch = {id} LIMIT 200");
+            while self.run(|c| {
+                c.query_drop(&sql)?;
+                Ok(c.affected_rows() > 0)
+            })? {}
+        }
+        self.run(|c| Ok(c.query_drop(format!("DELETE FROM ofs_branch WHERE id = {id} AND name IS NULL"))?))
+    }
+
+    /// Rebuild the image of a branch as of journal row `upto`.
+    pub fn load(&self, info: &Info, upto: u64) -> Res<Tree> {
+        let id = info.id;
+        let start: u64 = self.run(|c| {
+            let sql = format!(
+                "SELECT COALESCE(MAX(seq), 0) FROM ofs_journal WHERE branch = {id} AND ckpt = 1 AND seq <= {upto}"
+            );
+            Ok(c.query_first(sql)?.unwrap_or(0))
+        })?;
+        let mut tree = Tree::default();
+        if start == 0 {
+            if info.parent == 0 {
+                return Err("branch has no checkpoint".into());
+            }
+            let parent = self
+                .info_where(&format!("id = {}", info.parent))?
+                .ok_or_else(|| Error::from("parent branch is missing"))?;
+            tree = self.load(&parent, info.fork_seq)?;
+        }
+        let rows: Vec<Vec<u8>> = self.run(|c| {
+            Ok(c.query(format!(
+                "SELECT data FROM ofs_journal WHERE branch = {id} AND seq >= {start} AND seq <= {upto} ORDER BY seq"
+            ))?)
+        })?;
+        for r in rows {
+            tree.apply(&unpack(&r)?)?;
+        }
+        Ok(tree)
+    }
+
+    fn get_object(&self, branch: u64, id: u64) -> Res<Option<Vec<u8>>> {
+        self.run(|c| Ok(c.exec_first("SELECT data FROM ofs_object WHERE branch = ? AND id = ?", (branch, id))?))
+    }
+}
+
+/// Objects never change, so one cache serves every branch of the database.
+pub struct Cache {
+    db: Arc<Db>,
+    cap: usize,
+    inner: Mutex<Lru>,
+    arrived: Condvar,
+}
+
+type Key = (u64, u64);
+
+#[derive(Default)]
+struct Lru {
+    map: HashMap<Key, (Arc<Vec<u8>>, u64)>,
+    order: BTreeMap<u64, Key>,
+    tick: u64,
+    bytes: usize,
+    loading: HashSet<Key>,
+}
+
+impl Cache {
+    pub fn new(db: Arc<Db>, cap: usize) -> Cache {
+        Cache { db, cap, inner: Mutex::default(), arrived: Condvar::new() }
+    }
+
+    pub fn put(&self, key: Key, data: Arc<Vec<u8>>) {
+        let mut l = self.inner.lock().unwrap();
+        l.tick += 1;
+        let tick = l.tick;
+        l.bytes += data.len();
+        if let Some((old, t)) = l.map.insert(key, (data, tick)) {
+            l.bytes -= old.len();
+            l.order.remove(&t);
+        }
+        l.order.insert(tick, key);
+        while l.bytes > self.cap {
+            let Some((_, k)) = l.order.pop_first() else { break };
+            if let Some((old, _)) = l.map.remove(&k) {
+                l.bytes -= old.len();
+            }
+        }
+    }
+
+    /// `None` means the object was reclaimed: the caller holds a stale reference.
+    pub fn get(&self, r: &ObjRef) -> Res<Option<Arc<Vec<u8>>>> {
+        let key = (r.branch, r.id);
+        let mut l = self.inner.lock().unwrap();
+        loop {
+            l.tick += 1;
+            let tick = l.tick;
+            if let Some((data, t)) = l.map.get_mut(&key) {
+                let (data, old) = (data.clone(), std::mem::replace(t, tick));
+                l.order.remove(&old);
+                l.order.insert(tick, key);
+                return Ok(Some(data));
+            }
+            if l.loading.insert(key) {
+                break;
+            }
+            l = self.arrived.wait(l).unwrap(); // another reader is fetching it
+        }
+        drop(l);
+        let got = self.db.get_object(r.branch, r.id).and_then(|o| match o {
+            Some(o) => Ok(Some(Arc::new(unpack(&o)?))),
+            None => Ok(None),
+        });
+        if let Ok(Some(data)) = &got {
+            self.put(key, data.clone());
+        }
+        self.inner.lock().unwrap().loading.remove(&key);
+        self.arrived.notify_all();
+        got
+    }
+}
