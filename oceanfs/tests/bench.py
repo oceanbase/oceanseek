@@ -89,7 +89,8 @@ def main():
     res["usable_branch_ms"] = round(statistics.median(totals), 2)
     res["trials"] = parts
 
-    s0 = storage()
+    before = storage()
+    s0 = storage()  # nothing happened in between: the database's own background noise
     fs("fork", "main", "space")
     fs("mount", "space", f"{work}/space")
     s1 = storage()
@@ -102,8 +103,8 @@ def main():
         os.unlink(f"{work}/space/{names[-1 - i]}")
     os.sync()
     s2 = storage()
-    if None not in (s0, s1, s2):
-        res["storage_bytes"] = {"fork": s1 - s0, "changes": s2 - s1}
+    if None not in (before, s0, s1, s2):
+        res["storage_bytes"] = {"idle": s0 - before, "fork": s1 - s0, "changes": s2 - s1}
     fs("unmount", f"{work}/space")
     res["drop_ms"] = round(timed(lambda: fs("drop", "space")), 1)
     fs("unmount", f"{work}/main")
