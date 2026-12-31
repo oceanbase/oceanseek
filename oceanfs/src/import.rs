@@ -54,9 +54,12 @@ fn node(path: &Path, m: &Metadata) -> Res<Node> {
     Ok(n)
 }
 
+/// Inode number and source path of a file whose contents have to be read.
+type Source = (u64, PathBuf);
+
 /// Read the directory structure. Returns nodes by position (inode number - 1) and
 /// the regular files that have contents.
-fn scan(root: &Path) -> Res<(Vec<Node>, Vec<(u64, PathBuf)>)> {
+fn scan(root: &Path) -> Res<(Vec<Node>, Vec<Source>)> {
     let m = std::fs::metadata(root).map_err(|e| at(root, e))?;
     if !m.is_dir() {
         return Err(at(root, "not a directory"));

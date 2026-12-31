@@ -17,6 +17,8 @@ pub struct Error {
 }
 
 pub type Res<T> = Result<T, Error>;
+/// A branch name and the name of its parent, if that still has one.
+pub type Listed = (Vec<u8>, Option<Vec<u8>>);
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -221,8 +223,8 @@ impl Db {
         })
     }
 
-    /// `(name, parent name)` of every visible branch.
-    pub fn list(&self) -> Res<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+    /// Every visible branch.
+    pub fn list(&self) -> Res<Vec<Listed>> {
         self.run(|c| {
             Ok(c.query(
                 "SELECT b.name, p.name FROM ofs_branch b LEFT JOIN ofs_branch p ON p.id = b.parent
