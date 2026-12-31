@@ -12,7 +12,7 @@ is complete, writable and independent of the original.
 
 ```sh
 cd oceanfs
-cargo build --release
+./build.sh        # or `cargo build --release`; the script links statically, which starts faster
 export PATH="$PWD/target/release:$PATH"
 
 export OCEANFS_HOST=127.0.0.1 OCEANFS_PORT=2881
@@ -59,8 +59,10 @@ oceanfs drop trial
   holding the parent's journal position. Rows after that position are invisible to the child,
   so later changes cannot leak in, however long the child stays unmounted. The child
   starts from the parent's in-memory tree; without one it replays the journal.
-- **Mount** of a branch forked by the same daemon starts at once, while a query confirms that
-  no other host has changed the branch since. The command returns after both.
+- **Mount** of a branch forked by the same daemon returns once the mountpoint is attached. The
+  kernel holds back every access until a query has confirmed what the branch contains, so
+  nobody sees outdated files if another host changed it. If another host dropped it, accesses
+  fail with "not connected".
 - **Writes** are acknowledged once applied in memory. A committer continuously writes
   everything that changed as one transaction, so OceanSeek always holds a state that the file
   system really had. `fsync`, `fork` and `unmount` wait for it.
