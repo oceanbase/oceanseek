@@ -387,10 +387,14 @@ def commands_right_after_exit(e):
         m = e.mount("main")
         assert len(get(f"{m}/big")) == 120 << 20  # a large process takes longer to go away
         for j in range(i):
-            assert get(f"{m}/r{j}") == b"%d" % j * 100_000
-        put(f"{m}/r{i}", b"%d" % i * 100_000)
+            got = get(f"{m}/r{j}")
+            assert got == b"%d" % j * 100_000, (i, j, len(got))
+        with open(f"{m}/r{i}", "wb") as f:
+            f.write(b"%d" % i * 100_000)
+            f.flush()
+            if i % 3 == 0:
+                os.fsync(f.fileno())
         if i % 3 == 0:
-            os.sync()
             os.kill(daemon_pid(), signal.SIGKILL)  # do not wait, and leave the mount behind
         else:
             e.umount(m)

@@ -86,7 +86,8 @@ command starts it; it exits after 30 idle minutes.
 
 - After a crash of the daemon or host, writes from the last moments that were not followed by
   `fsync` can be missing, as on a local file system. What remains is always a consistent
-  earlier state.
+  earlier state. The kernel does not tell FUSE file systems about a global `sync`, so use
+  `fsync` (or `sync FILE`), `fork` or `unmount` to be sure.
 - A daemon crash disconnects all mounts of that database. Mount again to continue.
 - If OceanSeek stays unreachable for a minute while changes are pending, the mount returns
   `EIO` until it is mounted again.
@@ -107,6 +108,7 @@ tests of the challenge and:
 
 - random operations compared with a local directory, across remounts and forks
 - `kill -9` of the daemon at random moments, and synced data afterwards
+- commands issued while a daemon is still exiting
 - forks taken while files are being written
 - journal replay through several generations, and children of dropped parents
 - 100 branches created and mounted concurrently
