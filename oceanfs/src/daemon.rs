@@ -171,11 +171,9 @@ impl Daemon {
 
     fn import(&self, src: &Path, name: &[u8]) -> Res<String> {
         let _claim = self.claim(name);
-        if self.db.info(name)?.is_some() {
+        let Some((id, tree)) = import(&self.db, &self.cache, src, name, CONNECTIONS)? else {
             return Err(format!("branch '{}' already exists", show(name)).into());
-        }
-        self.db.rehearse_fork(); // likely to come next
-        let (id, tree) = import(&self.db, &self.cache, src, name)?;
+        };
         let n = tree.nodes.len() - 1;
         if let Some(info) = self.db.info(name)?.filter(|i| i.id == id) {
             self.remember(id, info.seq, tree);
@@ -382,8 +380,11 @@ impl Daemon {
     }
 
     fn handle(self: &Arc<Self>, args: &[Vec<u8>]) -> Res<String> {
-        self.db.ensure_schema(CONNECTIONS)?;
-        self.db.warm(CONNECTIONS);
+        if args[0] != b"import" {
+            // An import does this itself, along with other work.
+            self.db.ensure_schema(CONNECTIONS)?;
+            self.db.ensure_journal()?;
+        }
         self.prune();
         let path = |i: usize| Path::new(OsStr::from_bytes(&args[i]));
         match (args[0].as_slice(), args.len()) {
@@ -471,7 +472,7 @@ pub fn run(listener: UnixListener, db: Db, cache_bytes: usize) {
 
     let d2 = d.clone();
     std::thread::spawn(move || {
-        if d2.db.ensure_schema(CONNECTIONS).is_ok() {
+        if d2.db.ensure_schema(CONNECTIONS).and_then(|_| d2.db.ensure_journal()).is_ok() {
             d2.reap(); // finish what an earlier process left behind
         }
         loop {

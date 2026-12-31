@@ -1,7 +1,7 @@
 //! Bulk load of a local directory into a new branch.
 //!
-//! Files are cut into chunks, chunks are packed into 1 MiB objects, and several
-//! workers read, compress and insert objects at the same time. The branch gets its
+//! Files are cut into chunks and chunks are packed into 1 MiB objects. Some threads read
+//! and compress them while others insert them. The branch gets its
 //! name in the transaction that writes its metadata, so a failed import is never visible.
 
 use crate::branch::{now, OBJECT};
@@ -13,9 +13,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
 
-const WORKERS: usize = 8;
+const PACKERS: usize = 4;
+const SENDERS: usize = 8;
+/// Objects read ahead of the senders.
+const QUEUE: usize = 32;
 
 /// `len` bytes at `off` of file `file`, always within one chunk.
 struct Part {
@@ -104,10 +108,8 @@ fn scan(root: &Path) -> Res<(Vec<Node>, Vec<Source>)> {
     Ok((nodes, files))
 }
 
-/// Returns the branch id and its image.
-pub fn import(db: &Arc<Db>, cache: &Cache, src: &Path, name: &[u8]) -> Res<(u64, Tree)> {
-    let (nodes, files) = scan(src)?;
-
+/// Cut the files into chunks and assign them to objects.
+fn plan(nodes: &[Node], files: &[Source]) -> Vec<Vec<Part>> {
     let mut objects: Vec<Vec<Part>> = Vec::new();
     let mut room = 0;
     for (file, (ino, _)) in files.iter().enumerate() {
@@ -124,59 +126,121 @@ pub fn import(db: &Arc<Db>, cache: &Cache, src: &Path, name: &[u8]) -> Res<(u64,
             off += len as u64;
         }
     }
+    objects
+}
 
-    let branch = db.new_branch()?;
-    let result = (|| {
-        let next = AtomicUsize::new(0);
-        let abort = AtomicBool::new(false);
-        let work = || -> Res<Vec<(u64, u32, ObjRef)>> {
-            let mut out = Vec::new();
-            let mut open: Option<(usize, File)> = None;
-            let mut buf = Vec::with_capacity(OBJECT);
-            loop {
-                let i = next.fetch_add(1, Relaxed);
-                let Some(parts) = objects.get(i).filter(|_| !abort.load(Relaxed)) else { return Ok(out) };
-                buf.clear();
-                for p in parts {
-                    let (ino, path) = &files[p.file];
-                    if open.as_ref().is_none_or(|(f, _)| *f != p.file) {
-                        open = Some((p.file, File::open(path).map_err(|e| at(path, e))?));
-                    }
-                    let start = buf.len();
-                    buf.resize(start + p.len, 0);
-                    let f = &open.as_ref().unwrap().1;
-                    f.read_exact_at(&mut buf[start..], p.off)
-                        .map_err(|e| at(path, format!("changed during import: {e}")))?;
-                    let r = ObjRef { branch, id: i as u64 + 1, off: start as u32, len: p.len as u32 };
-                    out.push((*ino, (p.off / CHUNK as u64) as u32, r));
-                }
-                db.put_object(branch, i as u64 + 1, 1, &pack(&buf))?;
-                let data = std::mem::replace(&mut buf, Vec::with_capacity(OBJECT));
-                cache.put((branch, i as u64 + 1), Arc::new(data));
+fn read(parts: &[Part], files: &[Source]) -> Res<Vec<u8>> {
+    let mut buf = Vec::with_capacity(OBJECT);
+    let mut open: Option<(usize, File)> = None;
+    for p in parts {
+        let path = &files[p.file].1;
+        if open.as_ref().is_none_or(|(f, _)| *f != p.file) {
+            open = Some((p.file, File::open(path).map_err(|e| at(path, e))?));
+        }
+        let start = buf.len();
+        buf.resize(start + p.len, 0);
+        let f = &open.as_ref().unwrap().1;
+        f.read_exact_at(&mut buf[start..], p.off).map_err(|e| at(path, format!("changed during import: {e}")))?;
+    }
+    Ok(buf)
+}
+
+/// Store everything below `src` and return its image. `branch` is filled in by another
+/// thread, with `None` if there will be no branch.
+fn load(db: &Db, cache: &Cache, src: &Path, branch: &OnceLock<Option<u64>>) -> Res<Tree> {
+    let (mut nodes, files) = scan(src)?;
+    let objects = plan(&nodes, &files);
+    let next = AtomicUsize::new(0);
+    let abort = AtomicBool::new(false);
+    let (tx, rx) = sync_channel::<(u64, Vec<u8>, Vec<u8>)>(QUEUE);
+    let rx = Mutex::new(rx);
+
+    let pack_all = |tx: SyncSender<_>| -> Res<()> {
+        loop {
+            let i = next.fetch_add(1, Relaxed);
+            let Some(parts) = objects.get(i).filter(|_| !abort.load(Relaxed)) else { return Ok(()) };
+            let raw = read(parts, &files)?;
+            let stored = pack(&raw);
+            tx.send((i as u64 + 1, raw, stored)).unwrap(); // the receiver outlives us
+        }
+    };
+    let send_all = || -> Res<()> {
+        let branch = *branch.wait();
+        let mut result = Ok(());
+        loop {
+            // After a failure keep emptying the queue, or the packers could wait forever.
+            let Ok((id, raw, stored)) = rx.lock().unwrap().recv() else { return result };
+            if abort.load(Relaxed) {
+                continue;
             }
-        };
-        let done: Vec<_> = std::thread::scope(|s| {
-            let ws: Vec<_> = (0..WORKERS.min(objects.len()))
-                .map(|_| s.spawn(|| work().inspect_err(|_| abort.store(true, Relaxed))))
-                .collect();
-            ws.into_iter().map(|w| w.join().unwrap()).collect::<Res<_>>()
-        })?;
-        let mut nodes = nodes;
-        for (ino, idx, r) in done.into_iter().flat_map(|v: Vec<_>| v) {
-            nodes[ino as usize - 1].chunks.insert(idx, Chunk::Obj(r));
+            match branch.map(|b| db.put_object(b, id, 1, &stored).map(|_| b)) {
+                Some(Ok(b)) => cache.put((b, id), Arc::new(raw)),
+                failed => {
+                    abort.store(true, Relaxed);
+                    result = failed.map_or(Ok(()), |r| r.map(|_| ()));
+                }
+            }
         }
-        let mut tree = Tree::default();
-        for (i, n) in nodes.into_iter().enumerate() {
-            tree.insert(i as u64 + 1, n);
+    };
+    std::thread::scope(|s| {
+        let mut all = Vec::new();
+        for _ in 0..PACKERS.min(objects.len()) {
+            let tx = tx.clone();
+            all.push(s.spawn(|| pack_all(tx).inspect_err(|_| abort.store(true, Relaxed))));
         }
-        db.publish(branch, &tree.encode_all(), name)?;
-        Ok(tree)
-    })();
-    match result {
-        Ok(tree) => Ok((branch, tree)),
-        Err(e) => {
-            let _ = db.erase(branch);
-            Err(e)
+        drop(tx);
+        for _ in 0..SENDERS.min(objects.len()) {
+            all.push(s.spawn(send_all));
+        }
+        all.into_iter().try_for_each(|t| t.join().unwrap())
+    })?;
+
+    let branch = branch.wait().unwrap_or(0);
+    for (i, parts) in objects.iter().enumerate() {
+        let mut off = 0;
+        for p in parts {
+            let r = ObjRef { branch, id: i as u64 + 1, off, len: p.len as u32 };
+            let ino = files[p.file].0;
+            nodes[ino as usize - 1].chunks.insert((p.off / CHUNK as u64) as u32, Chunk::Obj(r));
+            off += r.len;
         }
     }
+    let mut tree = Tree::default();
+    for (i, n) in nodes.into_iter().enumerate() {
+        tree.insert(i as u64 + 1, n);
+    }
+    Ok(tree)
+}
+
+/// Returns the branch id and its image, or `None` if the name is taken.
+///
+/// On first use the tables have to be created, which takes longer than anything else here.
+/// Meanwhile the files are read and compressed.
+pub fn import(db: &Arc<Db>, cache: &Cache, src: &Path, name: &[u8], connections: usize) -> Res<Option<(u64, Tree)>> {
+    let branch = OnceLock::new();
+    std::thread::scope(|s| {
+        let reserved = s.spawn(|| {
+            let r = db.ensure_schema(connections).and_then(|_| db.new_branch(name));
+            let _ = branch.set(r.as_ref().ok().copied().flatten());
+            r
+        });
+        let journal = s.spawn(|| match branch.wait() {
+            Some(_) => {
+                db.rehearse_fork(); // likely to come next
+                db.ensure_journal()
+            }
+            None => Ok(()),
+        });
+        let tree = load(db, cache, src, &branch);
+        let Some(id) = reserved.join().unwrap()? else { return Ok(None) };
+        let journal = journal.join().unwrap();
+        let done = tree.and_then(|t| journal.and_then(|_| db.publish(id, &t.encode_all(), name)).map(|_| t));
+        match done {
+            Ok(tree) => Ok(Some((id, tree))),
+            Err(e) => {
+                let _ = db.erase(id);
+                Err(e)
+            }
+        }
+    })
 }

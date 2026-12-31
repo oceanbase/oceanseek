@@ -76,27 +76,34 @@ const RETRY_DATA: Duration = Duration::from_secs(600);
 const RETRY_FIRST: Duration = Duration::from_secs(15);
 const MAX_DELAY: Duration = Duration::from_secs(1);
 
-const SCHEMA: [(&str, &str); 3] = [
-    ("ofs_branch", "CREATE TABLE IF NOT EXISTS ofs_branch (
-        id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
-        name VARBINARY(255) NULL,
-        parent BIGINT NOT NULL DEFAULT 0,
-        fork_seq BIGINT NOT NULL DEFAULT 0,
-        created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        UNIQUE KEY ofs_branch_name (name))"),
-    ("ofs_journal", "CREATE TABLE IF NOT EXISTS ofs_journal (
-        branch BIGINT NOT NULL,
-        seq BIGINT NOT NULL,
-        ckpt TINYINT NOT NULL,
-        data LONGBLOB NOT NULL,
-        PRIMARY KEY (branch, seq))"),
-    ("ofs_object", "CREATE TABLE IF NOT EXISTS ofs_object (
-        branch BIGINT NOT NULL,
-        id BIGINT NOT NULL,
-        seq BIGINT NOT NULL,
-        data LONGBLOB NOT NULL,
-        PRIMARY KEY (branch, id))"),
-];
+const BRANCH: (&str, &str) = (
+    "ofs_branch",
+    "CREATE TABLE IF NOT EXISTS ofs_branch (
+    id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    name VARBINARY(255) NULL,
+    parent BIGINT NOT NULL DEFAULT 0,
+    fork_seq BIGINT NOT NULL DEFAULT 0,
+    created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY ofs_branch_name (name))",
+);
+const JOURNAL: (&str, &str) = (
+    "ofs_journal",
+    "CREATE TABLE IF NOT EXISTS ofs_journal (
+    branch BIGINT NOT NULL,
+    seq BIGINT NOT NULL,
+    ckpt TINYINT NOT NULL,
+    data LONGBLOB NOT NULL,
+    PRIMARY KEY (branch, seq))",
+);
+const OBJECT: (&str, &str) = (
+    "ofs_object",
+    "CREATE TABLE IF NOT EXISTS ofs_object (
+    branch BIGINT NOT NULL,
+    id BIGINT NOT NULL,
+    seq BIGINT NOT NULL,
+    data LONGBLOB NOT NULL,
+    PRIMARY KEY (branch, id))",
+);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Info {
@@ -122,6 +129,8 @@ pub struct Db {
     /// Connections being opened.
     opening: AtomicUsize,
     ready: Mutex<bool>,
+    /// Whether the journal table exists, which is created last.
+    journal: Mutex<bool>,
 }
 
 pub fn hex(b: &[u8]) -> String {
@@ -149,6 +158,7 @@ impl Db {
             pool: Mutex::new(Vec::new()),
             opening: AtomicUsize::new(0),
             ready: Mutex::new(false),
+            journal: Mutex::new(false),
         }
     }
 
@@ -156,10 +166,13 @@ impl Db {
         Ok(Conn::new(self.opts.clone().db_name(Some(&self.database)))?)
     }
 
-    /// Create the database and tables on first use.
+    /// Create the database on first use, and its tables apart from the journal.
     pub fn ensure_schema(self: &Arc<Self>, connections: usize) -> Res<()> {
         let started = Instant::now();
         let mut ready = self.ready.lock().unwrap();
+        if *ready {
+            self.warm(connections);
+        }
         while !*ready {
             match self.create_schema(connections) {
                 Ok(()) => *ready = true,
@@ -185,12 +198,24 @@ impl Db {
         }
         self.warm(connections - 1); // ready by the time the tables are
         let have: Vec<String> = conn.query("SHOW TABLES LIKE 'ofs\\_%'")?;
-        for (table, sql) in SCHEMA {
+        for (table, sql) in [BRANCH, OBJECT] {
             if !have.iter().any(|t| t == table) {
                 conn.query_drop(sql)?;
             }
         }
+        *self.journal.lock().unwrap() = have.iter().any(|t| t == JOURNAL.0);
         self.pool.lock().unwrap().push(conn);
+        Ok(())
+    }
+
+    /// Create what `ensure_schema` left out. Creating a table takes about as long as
+    /// uploading 10 MB, so an import does both at once.
+    pub fn ensure_journal(&self) -> Res<()> {
+        let mut exists = self.journal.lock().unwrap();
+        if !*exists {
+            self.run(|c| Ok(c.query_drop(JOURNAL.1)?))?;
+            *exists = true;
+        }
         Ok(())
     }
 
@@ -276,11 +301,17 @@ impl Db {
         })
     }
 
-    /// Reserve an id for a branch that stays invisible until it is named.
-    pub fn new_branch(&self) -> Res<u64> {
+    /// Reserve an id for a branch that stays invisible until it is given its name.
+    /// `None` if the name is taken already.
+    pub fn new_branch(&self, name: &[u8]) -> Res<Option<u64>> {
+        let sql = format!(
+            "INSERT INTO ofs_branch (name) SELECT NULL FROM DUAL
+             WHERE NOT EXISTS (SELECT 1 FROM ofs_branch WHERE name = {})",
+            hex(name)
+        );
         self.run(|c| {
-            c.query_drop("INSERT INTO ofs_branch (name) VALUES (NULL)")?;
-            Ok(c.last_insert_id())
+            c.query_drop(&sql)?;
+            Ok((c.affected_rows() > 0).then(|| c.last_insert_id()))
         })
     }
 
