@@ -7,11 +7,12 @@ fork is complete, writable and independent, and costs one small row.
 
 You need Linux with `/dev/fuse`, a stable Rust toolchain (1.85 or later), and a MySQL-mode
 OceanSeek tenant. `fusermount3` (package `fuse3`) is needed only when not running as root. No C
-libraries are required.
+libraries are required. `build.sh` links the program statically if the system has a static C
+library, because each command then starts faster; otherwise it builds as usual.
 
 ```sh
 cd tools/oceanfs-log
-cargo build --release --locked
+./build.sh            # or: cargo build --release
 export PATH="$PWD/target/release:$PATH"
 
 export OCEANFS_HOST=127.0.0.1 OCEANFS_PORT=2881

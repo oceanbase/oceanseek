@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use libc::{EINVAL, EIO, ENOENT, ENOSYS, EOPNOTSUPP};
+use libc::{EINVAL, ENOENT, ENOSYS, EOPNOTSUPP};
 
 use crate::tree::*;
 use crate::volume::{Change, Errno, Volume};
@@ -19,6 +19,8 @@ use crate::volume::{Change, Errno, Volume};
 /// Largest write. The request buffer also holds the headers.
 pub const MAX_WRITE: usize = 1024 * 1024;
 pub const BUFFER: usize = MAX_WRITE + 64 * 1024;
+/// A name that exists only on a mount without a workspace.
+pub const REHEARSAL: &str = ".oceanfs";
 const FOREVER: u64 = 365 * 86400;
 const IN_HEADER: usize = 40;
 const OUT_HEADER: usize = 16;
@@ -158,7 +160,7 @@ impl Session {
             op::DESTROY => Ok(()),
             _ => match self.volume.get() {
                 Some(volume) => self.dispatch(volume, opcode, node, (uid, gid), &mut args, out),
-                None => Err(EIO),
+                None => Self::rehearse(opcode, node, &mut args, out),
             },
         };
         let error = match result {
@@ -173,6 +175,28 @@ impl Session {
         out[4..8].copy_from_slice(&error.to_ne_bytes());
         out[8..16].copy_from_slice(&unique.to_ne_bytes());
         true
+    }
+
+    /// Answer before a workspace is attached. Nothing but `mount::rehearse` asks.
+    fn rehearse(opcode: u32, node: u64, args: &mut Args, out: &mut Vec<u8>) -> Result<(), Errno> {
+        const FILE: u64 = u64::MAX - 1;
+        match opcode {
+            op::LOOKUP if args.name()? == REHEARSAL.as_bytes() => {
+                // Without a lifetime, the kernel keeps neither the name nor the attributes.
+                put64(out, &[FILE, 0, 0, 0]);
+                put32(out, &[0, 0]);
+                put_attributes(out, FILE, &Inode::new(S_IFREG | 0o444, 0, 0));
+            }
+            op::GETATTR => {
+                let mode = if node == ROOT { S_IFDIR | 0o555 } else { S_IFREG | 0o444 };
+                put64(out, &[0]);
+                put32(out, &[0, 0]);
+                put_attributes(out, node, &Inode::new(mode, 0, 0));
+            }
+            op::RELEASE => {}
+            _ => return Err(ENOSYS),
+        }
+        Ok(())
     }
 
     fn init(args: &mut Args, out: &mut Vec<u8>) -> Result<(), Errno> {

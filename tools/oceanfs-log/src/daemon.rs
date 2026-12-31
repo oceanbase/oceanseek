@@ -173,6 +173,7 @@ impl Daemon {
                 mount: Mount::serve(fd),
                 device: Device { fd: device.fd, detached: device.detached.take() },
             };
+            mount::rehearse(&ready.device);
             self.prepared.lock().unwrap().push(ready);
         }
     }
@@ -391,6 +392,7 @@ impl Daemon {
         }
     }
 
+    /// Handle one request.
     fn converse(self: &Arc<Daemon>, mut stream: UnixStream) {
         let mut request = Vec::new();
         let mut length = [0u8; 4];
@@ -421,8 +423,6 @@ impl Daemon {
         if is_stop || useless {
             std::process::exit(0);
         }
-        // The caller waits for the end of the stream.
-        drop(stream);
         // Refill after the caller has had time to use the mount.
         if args[0] == b"mount" {
             std::thread::sleep(Duration::from_millis(100));
@@ -457,17 +457,35 @@ pub fn run(config: Config) -> Result<(), String> {
     std::thread::spawn(move || opener.open());
     std::thread::spawn(move || preparer.prepare());
     std::thread::spawn(move || maintainer.maintain());
-    accept(&daemon, &listener)
+    let listener = Arc::new(listener);
+    for _ in 0..2 {
+        let (daemon, listener) = (daemon.clone(), listener.clone());
+        std::thread::spawn(move || accept(&daemon, &listener));
+    }
+    loop {
+        std::thread::park();
+    }
 }
 
-fn accept(daemon: &Arc<Daemon>, listener: &UnixListener) -> Result<(), String> {
+/// Serve requests on this thread. Another thread is always ready for the next request, so that
+/// no request waits for a thread to start.
+fn accept(daemon: &Arc<Daemon>, listener: &Arc<UnixListener>) {
+    static WAITING: AtomicUsize = AtomicUsize::new(0);
+    const SPARE: usize = 3;
     loop {
-        let (stream, _) = listener.accept().map_err(|e| e.to_string())?;
-        let daemon = daemon.clone();
-        std::thread::spawn(move || {
-            daemon.active.fetch_add(1, Ordering::SeqCst);
-            daemon.converse(stream);
-            daemon.active.fetch_sub(1, Ordering::SeqCst);
-        });
+        WAITING.fetch_add(1, Ordering::SeqCst);
+        let accepted = listener.accept();
+        let left = WAITING.fetch_sub(1, Ordering::SeqCst) - 1;
+        let Ok((stream, _)) = accepted else { std::process::exit(1) };
+        daemon.active.fetch_add(1, Ordering::SeqCst);
+        if left == 0 {
+            let (daemon, listener) = (daemon.clone(), listener.clone());
+            std::thread::spawn(move || accept(&daemon, &listener));
+        }
+        daemon.converse(stream);
+        daemon.active.fetch_sub(1, Ordering::SeqCst);
+        if WAITING.load(Ordering::SeqCst) >= SPARE {
+            return;
+        }
     }
 }

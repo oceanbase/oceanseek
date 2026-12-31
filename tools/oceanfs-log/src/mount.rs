@@ -34,7 +34,9 @@ mod linux {
     use std::os::fd::{AsRawFd, FromRawFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
     use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
 
     const FLAGS: libc::c_ulong = libc::MS_NOSUID | libc::MS_NODEV;
     const SET_FLAG: usize = 0;
@@ -86,6 +88,17 @@ mod linux {
         Ok(Device { fd, detached: Some(detached) })
     }
 
+    /// Open and close a file on a prepared mount. The kernel learns that this file system wants
+    /// no OPEN and FLUSH requests, before the first real file is read.
+    pub fn rehearse(device: &Device) {
+        if let Some(mount) = &device.detached {
+            let name = CString::new(crate::fuse::REHEARSAL).expect("no NUL");
+            drop(owned(
+                unsafe { libc::openat(mount.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) }.into(),
+            ));
+        }
+    }
+
     /// Move a prepared mount to its mount point.
     pub fn attach(device: &mut Device, path: &Path) -> io::Result<()> {
         const FROM_EMPTY_PATH: usize = 4;
@@ -133,12 +146,17 @@ mod linux {
         Ok(Device { fd, detached: None })
     }
 
+    /// The helper, searched for once.
     fn fusermount() -> Command {
-        let found = |name: &str| {
+        static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+        let program = PROGRAM.get_or_init(|| {
             let path = std::env::var_os("PATH").unwrap_or_default();
-            std::env::split_paths(&path).chain(["/usr/bin".into(), "/bin".into()]).any(|d| d.join(name).exists())
-        };
-        Command::new(if found("fusermount3") { "fusermount3" } else { "fusermount" })
+            let places: Vec<PathBuf> =
+                ["/usr/bin".into(), "/bin".into()].into_iter().chain(std::env::split_paths(&path)).collect();
+            let find = |name: &str| places.iter().map(|place| place.join(name)).find(|p| p.exists());
+            find("fusermount3").or_else(|| find("fusermount")).unwrap_or_else(|| "fusermount3".into())
+        });
+        Command::new(program)
     }
 
     fn run(command: &mut Command) -> io::Result<()> {
@@ -198,7 +216,7 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{attach, mount, prepare, unmount};
+pub use linux::{attach, mount, prepare, rehearse, unmount};
 
 #[cfg(not(target_os = "linux"))]
 mod other {
@@ -211,6 +229,8 @@ mod other {
     pub fn prepare() -> io::Result<Device> {
         unsupported()
     }
+
+    pub fn rehearse(_: &Device) {}
 
     pub fn attach(_: &mut Device, _: &Path) -> io::Result<()> {
         unsupported()
@@ -226,4 +246,4 @@ mod other {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub use other::{attach, mount, prepare, unmount};
+pub use other::{attach, mount, prepare, rehearse, unmount};

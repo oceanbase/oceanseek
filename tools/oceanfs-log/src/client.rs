@@ -3,8 +3,8 @@
 
 //! The connection between the command line and the daemon.
 //!
-//! A request is a length followed by arguments separated by NUL. A reply is a status byte
-//! followed by text up to the end of the stream.
+//! A request is a length followed by arguments separated by NUL. A reply is a length followed
+//! by a status byte and text.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read, Write};
@@ -28,9 +28,14 @@ pub fn encode(reply: &Reply) -> Vec<u8> {
         Reply::Failed(text) => (1, text.as_str()),
         Reply::Again => (2, ""),
     };
-    let mut out = vec![code];
+    let mut out = (text.len() as u32 + 1).to_le_bytes().to_vec();
+    out.push(code);
     out.extend_from_slice(text.as_bytes());
     out
+}
+
+fn reply_length(reply: &[u8]) -> usize {
+    4 + u32::from_le_bytes(reply[..4].try_into().expect("four bytes")) as usize
 }
 
 /// One daemon serves each combination of user and database settings.
@@ -149,13 +154,21 @@ pub fn call(config: &Config, args: &[&[u8]]) -> Result<String, String> {
         }
         let mut reply = Vec::new();
         stream.write_all(&request).map_err(|e| format!("cannot reach the daemon: {e}"))?;
-        stream.read_to_end(&mut reply).map_err(|e| format!("the daemon ended unexpectedly: {e}"))?;
-        let text = String::from_utf8_lossy(reply.get(1..).unwrap_or_default()).into_owned();
-        match reply.first() {
-            Some(0) => return Ok(text),
-            Some(1) => return Err(text),
-            Some(_) => std::thread::sleep(Duration::from_millis(5)),
-            None => return Err("the daemon ended unexpectedly".into()),
+        // Nearly every reply arrives as a whole.
+        let mut part = [0u8; 4096];
+        while reply.len() < 5 || reply.len() < reply_length(&reply) {
+            match stream.read(&mut part) {
+                Ok(0) => return Err("the daemon ended unexpectedly".into()),
+                Ok(n) => reply.extend_from_slice(&part[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(format!("the daemon ended unexpectedly: {e}")),
+            }
+        }
+        let text = String::from_utf8_lossy(&reply[5..]).into_owned();
+        match reply[4] {
+            0 => return Ok(text),
+            1 => return Err(text),
+            _ => std::thread::sleep(Duration::from_millis(5)),
         }
     }
     Err("the daemon does not respond".into())
