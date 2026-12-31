@@ -1,9 +1,11 @@
 //! Attaching and detaching mountpoints.
 
 use std::ffi::CString;
+use std::fs::File;
 use std::io::{Error, Result};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -11,25 +13,59 @@ use std::process::{Command, Stdio};
 /// The setuid programs that mount and unmount for ordinary users.
 const HELPERS: [&str; 2] = ["fusermount3", "fusermount"];
 
-pub const SUBTYPE: &str = "oceanfs";
+const SUBTYPE: &str = "oceanfs";
 
 /// What appears as the source of the mount.
-pub fn source(branch: &str) -> String {
+fn source(branch: &str) -> String {
     format!("oceanfs:{branch}")
 }
 
-/// Mount as an ordinary user and return the connection to the kernel.
+fn is_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Mount and return the connection to the kernel, which holds back every access to the
+/// files until a session is started on it.
 ///
+/// Mounts made by root are open to all users.
+pub fn attach(path: &Path, branch: &str) -> Result<OwnedFd> {
+    if is_root() {
+        match attach_directly(path, branch) {
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => {} // root of a container
+            r => return r,
+        }
+    }
+    attach_with_helper(path, branch)
+}
+
+fn attach_directly(path: &Path, branch: &str) -> Result<OwnedFd> {
+    let mode = std::fs::metadata(path)?.mode() & libc::S_IFMT;
+    let dev = File::options().read(true).write(true).open("/dev/fuse")?;
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let options = format!(
+        "fd={},rootmode={mode:o},user_id={uid},group_id={gid},default_permissions,allow_other",
+        dev.as_raw_fd()
+    );
+    let [source, kind, options] = [source(branch), format!("fuse.{SUBTYPE}"), options].map(CString::new);
+    let (source, kind, options, path) = (source?, kind?, options?, CString::new(path.as_os_str().as_bytes())?);
+    let flags = libc::MS_NOSUID | libc::MS_NODEV;
+    match unsafe { libc::mount(source.as_ptr(), path.as_ptr(), kind.as_ptr(), flags, options.as_ptr().cast()) } {
+        0 => Ok(dev.into()),
+        _ => Err(Error::last_os_error()),
+    }
+}
+
 /// `fuser` can do this too, but starts the helper twice with `fork`, which copies the page
 /// tables of a process holding a large cache. Handing over the socket as standard input
 /// needs no code between fork and exec, so the standard library can use `posix_spawn`.
-pub fn attach(path: &Path, branch: &str) -> Result<OwnedFd> {
+fn attach_with_helper(path: &Path, branch: &str) -> Result<OwnedFd> {
     let source = source(branch).replace('\\', "\\\\").replace(',', "\\,");
+    let access = if is_root() { ",allow_other" } else { "" };
     let mut last = Error::other("no helper");
     for helper in HELPERS {
         let (ours, theirs) = UnixStream::pair()?;
         let child = Command::new(helper)
-            .args(["-o", &format!("fsname={source},subtype={SUBTYPE},default_permissions"), "--"])
+            .args(["-o", &format!("fsname={source},subtype={SUBTYPE},default_permissions{access}"), "--"])
             .arg(path)
             .env("_FUSE_COMMFD", "0")
             .stdin(OwnedFd::from(theirs))

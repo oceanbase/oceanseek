@@ -6,7 +6,7 @@
 Uses the database selected by the OCEANFS_* environment variables. Every test creates
 its own branches, so tests are independent and can run in parallel processes.
 """
-import hashlib, json, os, random, shutil, signal, stat, subprocess, sys, tempfile, threading, time, traceback
+import errno, hashlib, json, os, random, shutil, signal, stat, subprocess, sys, tempfile, threading, time, traceback
 
 BIN = os.path.abspath(os.environ.get("OCEANFS_BIN", "target/release/oceanfs"))
 RUN = f"{os.getpid():x}{int(time.time()) & 0xffff:x}"
@@ -299,8 +299,16 @@ def changes_by_another_host(e):
         stop_daemon()
     finally:
         os.environ["OCEANFS_STATE_DIR"] = here
-    assert "no branch" in fs("mount", e.b("dropped"), e.path("mnt-dropped"), ok=False)
-    assert not os.path.ismount(e.path("mnt-dropped"))
+    # A branch forked here is attached before the database has answered, but not served.
+    p = e.mount("dropped")
+    try:
+        assert not os.listdir(p), "contents of a dropped branch"
+        raise AssertionError("a dropped branch is served")
+    except OSError as err:
+        assert err.errno == errno.ENOTCONN, err
+    assert "no branch" in fs("mount", e.b("dropped"), p, ok=False)
+    e.umount(p)
+    assert os.listdir(p) == []
     assert get(e.mount("edited") + "/by-the-other") == b"edited"
     assert get(e.mount("replaced") + "/by-the-other") == b"main"
 

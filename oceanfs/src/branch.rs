@@ -131,14 +131,14 @@ impl Branch {
     }
 
     /// Create a child from everything acknowledged so far.
-    pub fn fork(&self, name: &[u8]) -> Res<(Info, Tree)> {
+    pub fn fork(&self, name: &[u8]) -> Res<(u64, Tree)> {
         self.flush()?;
         let _shared = self.maintenance.read().unwrap();
         let (seq, tree) = {
             let st = self.lock();
             (st.seq, st.committed.clone())
         };
-        Ok((Info::child(self.db.fork_mounted(self.id, seq, name)?, self.id, seq), tree))
+        Ok((self.db.fork_mounted(self.id, seq, name)?, tree))
     }
 
     /// Persist everything and end the committer. Returns the final image.

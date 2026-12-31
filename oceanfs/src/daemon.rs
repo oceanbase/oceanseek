@@ -7,31 +7,40 @@ use crate::branch::Branch;
 use crate::db::{Cache, Db, Error, Info, Res, DUPLICATE};
 use crate::fs::Fs;
 use crate::import::import;
-use crate::mount::{self, detach, is_stale, source, SUBTYPE};
+use crate::mount::{self, detach, is_stale};
 use crate::tree::Tree;
-use fuser::{BackgroundSession, Config, MountOption, Session, SessionACL};
+use fuser::{BackgroundSession, Config, Session, SessionACL};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const CONNECTIONS: usize = 8;
 /// Images of unmounted branches to keep, so that mounting them needs no replay.
 const WARM: usize = 256;
 const IDLE_EXIT: Duration = Duration::from_secs(1800);
+/// Threads waiting for the next request.
+const LISTENERS: usize = 4;
 
 struct Mounted {
     name: Vec<u8>,
     path: PathBuf,
-    branch: Arc<Branch>,
-    committer: std::thread::JoinHandle<()>,
-    session: Option<BackgroundSession>,
+    /// Filled in once the branch is served, with `None` if that failed.
+    serving: Arc<OnceLock<Option<Serving>>>,
+    /// Set when it is not served any more, or never will be.
     ended: Arc<AtomicBool>,
+}
+
+struct Serving {
+    branch: Arc<Branch>,
+    threads: Mutex<Option<(std::thread::JoinHandle<()>, BackgroundSession)>>,
 }
 
 pub struct Daemon {
@@ -67,7 +76,7 @@ impl Drop for Entered<'_> {
 #[derive(Default)]
 struct Warm {
     /// Branches forked here and not mounted since.
-    forked: HashMap<Vec<u8>, Info>,
+    forked: HashSet<Vec<u8>>,
     /// Branch id to journal position, image and time of last use.
     map: HashMap<u64, (u64, Tree, u64)>,
     clock: u64,
@@ -92,16 +101,16 @@ impl Warm {
     }
 }
 
-impl Mounted {
+impl Serving {
     /// Persist everything after the mount was detached. Returns the final image.
-    fn close(mut self) -> Res<(u64, Tree)> {
+    fn close(&self) -> Res<(u64, Tree)> {
+        let threads = self.threads.lock().unwrap().take();
+        let (committer, session) = threads.unzip();
         // Wait for queued requests, but do not unmount the path again, as something else
         // may be mounted there by now.
-        if let Some(s) = self.session.take() {
-            let _ = s.join();
-        }
+        session.map(BackgroundSession::join);
         let last = self.branch.stop()?;
-        let _ = self.committer.join();
+        committer.map(std::thread::JoinHandle::join);
         Ok(last)
     }
 }
@@ -143,9 +152,10 @@ impl Daemon {
 
     /// Persist and forget a mount whose session is over.
     fn retire(&self, m: Mounted) -> Res<()> {
-        let id = m.branch.id;
-        let (seq, tree) = m.close()?;
-        self.remember(id, seq, tree);
+        if let Some(s) = m.serving.wait() {
+            let (seq, tree) = s.close()?;
+            self.remember(s.branch.id, seq, tree);
+        }
         Ok(())
     }
 
@@ -164,9 +174,13 @@ impl Daemon {
         }
     }
 
-    fn live(&self, name: &[u8]) -> Option<(Arc<Branch>, PathBuf)> {
-        let l = self.mounts.lock().unwrap();
-        l.iter().find(|m| m.name == name).map(|m| (m.branch.clone(), m.path.clone()))
+    fn mountpoint(&self, name: &[u8]) -> Option<PathBuf> {
+        self.mounts.lock().unwrap().iter().find(|m| m.name == name).map(|m| m.path.clone())
+    }
+
+    fn live(&self, name: &[u8]) -> Option<Arc<Branch>> {
+        let serving = self.mounts.lock().unwrap().iter().find(|m| m.name == name).map(|m| m.serving.clone())?;
+        serving.wait().as_ref().map(|s| s.branch.clone())
     }
 
     fn import(&self, src: &Path, name: &[u8]) -> Res<String> {
@@ -190,44 +204,54 @@ impl Daemon {
         let (a, b) = (src.min(name), src.max(name));
         let _first = self.claim(a);
         let _second = (a != b).then(|| self.claim(b));
-        let (info, tree) = match self.live(src) {
-            Some((b, _)) => {
-                let (info, tree) = b.fork(name).map_err(exists)?;
-                (info, Some(tree))
+        let (id, tree) = match self.live(src) {
+            Some(b) => {
+                let (id, tree) = b.fork(name).map_err(exists)?;
+                (id, Some(tree))
             }
             None => {
                 let i = self.db.info(src)?.ok_or_else(|| Error::from(format!("no branch '{}'", show(src))))?;
                 let tree = self.warm.lock().unwrap().get(i.id, i.seq);
-                (Info::child(self.db.fork(i.id, i.seq, name).map_err(exists)?, i.id, i.seq), tree)
+                (self.db.fork(i.id, i.seq, name).map_err(exists)?, tree)
             }
         };
         if let Some(tree) = tree {
             let mut warm = self.warm.lock().unwrap();
-            warm.put(info.id, 0, tree);
+            warm.put(id, 0, tree);
             if warm.forked.len() >= WARM {
                 warm.forked.clear();
             }
-            warm.forked.insert(name.to_vec(), info);
+            warm.forked.insert(name.to_vec());
         }
         Ok(format!("forked '{}' from '{}'\n", show(name), show(src)))
     }
 
-    fn mount(&self, name: &[u8], path: &Path) -> Res<String> {
+    fn mount(self: &Arc<Self>, name: &[u8], path: &Path) -> Res<String> {
         let _claim = self.claim(name);
-        if let Some((_, at)) = self.live(name) {
+        if let Some(at) = self.mountpoint(name) {
             return Err(format!("branch '{}' is already mounted at {}", show(name), at.display()).into());
         }
-        let lookup = || self.db.info(name)?.ok_or_else(|| Error::from(format!("no branch '{}'", show(name))));
-        // A branch just forked here is most likely unchanged, so mount it while asking.
-        let (info, guess) = {
-            let mut warm = self.warm.lock().unwrap();
-            let forked = warm.forked.remove(name).and_then(|i| warm.get(i.id, i.seq).map(|t| (i, t)));
-            drop(warm);
-            match forked {
-                Some((info, tree)) => (info, Some(tree)),
-                None => (lookup()?, None),
+        // A branch just forked here is certain to exist, unless another host dropped it.
+        // So attach it while asking what it holds.
+        let forked = self.warm.lock().unwrap().forked.remove(name);
+        let known = if forked { None } else { Some(self.image(name)?) };
+
+        let (attached, fd) = sync_channel::<OwnedFd>(1);
+        let m = Mounted { name: name.to_vec(), path: PathBuf::new(), serving: Arc::default(), ended: Arc::default() };
+        let (d, name, serving, ended) = (self.clone(), m.name.clone(), m.serving.clone(), m.ended.clone());
+        std::thread::spawn(move || {
+            let image = known.map_or_else(|| d.image(&name), Ok);
+            let Ok(fd) = fd.recv() else { return };
+            // Until now the kernel has held back every access, so nobody can have seen
+            // anything but this image. On failure they get "not connected".
+            let r = image.and_then(|(info, tree)| d.serve(fd, &info, tree, ended.clone()));
+            if let Err(e) = &r {
+                eprintln!("mount of '{}': {e}", show(&name));
+                ended.store(true, Relaxed);
             }
-        };
+            let _ = serving.set(r.ok());
+        });
+
         if is_stale(path) {
             detach(path, true)?;
         }
@@ -237,72 +261,40 @@ impl Daemon {
         if self.mounts.lock().unwrap().iter().any(|m| m.path == path) {
             return Err(format!("{} is already a mountpoint", path.display()).into());
         }
-        let done = |m: Mounted| {
-            let text = format!("mounted '{}' at {}\n", show(name), m.path.display());
-            self.mounts.lock().unwrap().push(m);
-            Ok(text)
-        };
+        let fd = mount::attach(&path, &show(&m.name))
+            .map_err(|e| Error::from(format!("cannot mount at {}: {e}", path.display())))?;
+        let text = format!("mounted '{}' at {}\n", show(&m.name), path.display());
+        self.mounts.lock().unwrap().push(Mounted { path, ..m });
+        let _ = attached.send(fd);
+        Ok(text)
+    }
 
-        let info = match guess {
-            None => info,
-            Some(tree) => {
-                let (mounted, now) = std::thread::scope(|s| {
-                    let now = s.spawn(lookup);
-                    (self.attach(name, &path, &info, tree), now.join().unwrap())
-                });
-                if now.as_ref().is_ok_and(|n| *n == info) {
-                    return done(mounted?);
-                }
-                // Another host changed or dropped it.
-                if let Ok(m) = mounted {
-                    detach(&path, true)?;
-                    m.close()?;
-                }
-                now?
-            }
-        };
+    /// What the database holds for a branch now.
+    fn image(&self, name: &[u8]) -> Res<(Info, Tree)> {
+        let info = self.db.info(name)?.ok_or_else(|| Error::from(format!("no branch '{}'", show(name))))?;
         let warm = self.warm.lock().unwrap().get(info.id, info.seq);
         let tree = match warm {
             Some(t) => t,
             None => self.db.load(&info, info.seq)?,
         };
-        done(self.attach(name, &path, &info, tree)?)
+        Ok((info, tree))
     }
 
-    fn attach(&self, name: &[u8], path: &Path, info: &Info, tree: Tree) -> Res<Mounted> {
+    /// Start answering the kernel.
+    fn serve(&self, fd: OwnedFd, info: &Info, tree: Tree, ended: Arc<AtomicBool>) -> Res<Serving> {
         let (branch, committer) = Branch::start(self.db.clone(), self.cache.clone(), info, tree);
-        let ended = Arc::new(AtomicBool::new(false));
-        let fs = Fs {
-            branch: branch.clone(),
-            ended: ended.clone(),
-            dirs: Mutex::default(),
-            next_fh: AtomicU64::new(1),
-        };
+        let fs = Fs { branch: branch.clone(), ended, dirs: Mutex::default(), next_fh: AtomicU64::new(1) };
         let mut config = Config::default();
-        config.mount_options = vec![
-            MountOption::FSName(source(&show(name))),
-            MountOption::Subtype(SUBTYPE.into()),
-            MountOption::DefaultPermissions,
-        ];
         config.n_threads = Some(4);
-        let session = if unsafe { libc::geteuid() } == 0 {
-            config.acl = SessionACL::All;
-            fuser::spawn_mount(fs, path, &config)
-        } else {
-            mount::attach(path, &show(name)).and_then(|fd| {
-                let session = Session::from_fd(fs, fd, SessionACL::Owner, config).and_then(Session::spawn);
-                session.inspect_err(|_| drop(detach(path, true)))
-            })
-        };
-        let session = match session {
-            Ok(s) => s,
+        let acl = if unsafe { libc::geteuid() } == 0 { SessionACL::All } else { SessionACL::Owner };
+        match Session::from_fd(fs, fd, acl, config).and_then(Session::spawn) {
+            Ok(session) => Ok(Serving { branch, threads: Mutex::new(Some((committer, session))) }),
             Err(e) => {
                 let _ = branch.stop();
                 let _ = committer.join();
-                return Err(format!("cannot mount at {}: {e}", path.display()).into());
+                Err(e.into())
             }
-        };
-        Ok(Mounted { name: name.to_vec(), path: path.into(), branch, committer, session: Some(session), ended })
+        }
     }
 
     fn unmount(&self, target: &[u8], path: &Path) -> Res<String> {
@@ -319,7 +311,7 @@ impl Daemon {
             return Err(format!("'{}' is not mounted", show(target)).into());
         };
         let _claim = self.claim(&name);
-        let Some((_, path)) = self.live(&name) else { return Ok(String::new()) };
+        let Some(path) = self.mountpoint(&name) else { return Ok(String::new()) };
         // Detach first: a busy mount is reported and stays fully usable.
         if let Err(e) = detach(&path, false) {
             return Err(format!("cannot unmount {}: {e}", path.display()).into());
@@ -336,7 +328,7 @@ impl Daemon {
 
     fn drop_branch(self: &Arc<Self>, name: &[u8]) -> Res<String> {
         let _claim = self.claim(name);
-        if let Some((_, at)) = self.live(name) {
+        if let Some(at) = self.mountpoint(name) {
             return Err(format!("branch '{}' is mounted at {}; unmount it first", show(name), at.display()).into());
         }
         if !self.db.hide(name)? {
@@ -357,7 +349,7 @@ impl Daemon {
         let rows = self.db.list()?;
         let mut out = String::new();
         for (i, (name, parent)) in rows.iter().enumerate() {
-            let at = self.live(name).map(|(_, p)| p.display().to_string());
+            let at = self.mountpoint(name).map(|p| p.display().to_string());
             let status = if at.is_some() { "mounted" } else { "unmounted" };
             let parent = parent.as_deref().map(show);
             if json {
@@ -398,6 +390,22 @@ impl Daemon {
         }
     }
 
+    fn answer(self: &Arc<Self>, mut s: UnixStream) {
+        let Some(_entered) = self.enter() else { return };
+        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        let Ok(req) = read_frame(&mut s) else { return };
+        // Only a request confirmed like this may run, as the client repeats any other.
+        if s.write_all(&[1]).is_err() {
+            return;
+        }
+        let args: Vec<Vec<u8>> = req.split(|b| *b == 0).map(<[u8]>::to_vec).collect();
+        let reply = match self.handle(&args) {
+            Ok(text) => [&[0], text.as_bytes()].concat(),
+            Err(e) => [&[1], e.msg.as_bytes()].concat(),
+        };
+        let _ = write_frame(&mut s, &reply);
+    }
+
     /// Unmount everything and make it durable.
     fn shutdown(&self) {
         let mut g = self.gate.lock().unwrap();
@@ -408,10 +416,13 @@ impl Daemon {
             if detach(&m.path, false).is_err() {
                 let _ = detach(&m.path, true);
             }
-            if let Err(e) = m.branch.stop() {
-                eprintln!("branch '{}': {e}", show(&m.name));
+            // One that is not served yet cannot have changed.
+            if let Some(Some(s)) = m.serving.get() {
+                if let Err(e) = s.branch.stop() {
+                    eprintln!("branch '{}': {e}", show(&m.name));
+                }
             }
-            std::mem::forget(m.session); // the process is about to end
+            std::mem::forget(m); // the process is about to end
         }
     }
 }
@@ -486,19 +497,35 @@ pub fn run(listener: UnixListener, db: Db, cache_bytes: usize) {
         }
     });
 
-    for s in listener.incoming().flatten() {
-        let d = d.clone();
-        std::thread::spawn(move || {
-            let mut s = s;
-            let Some(_entered) = d.enter() else { return };
-            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
-            let Ok(req) = s.write_all(&[1]).and_then(|_| read_frame(&mut s)) else { return };
-            let args: Vec<Vec<u8>> = req.split(|b| *b == 0).map(<[u8]>::to_vec).collect();
-            let reply = match d.handle(&args) {
-                Ok(text) => [&[0], text.as_bytes()].concat(),
-                Err(e) => [&[1], e.msg.as_bytes()].concat(),
-            };
-            let _ = write_frame(&mut s, &reply);
-        });
+    let listener = Arc::new(listener);
+    let waiting = Arc::new(AtomicUsize::new(LISTENERS));
+    for _ in 1..LISTENERS {
+        let (d, l, w) = (d.clone(), listener.clone(), waiting.clone());
+        std::thread::spawn(move || listen(d, l, w));
+    }
+    loop {
+        // The process ends when this returns, so take the place of threads that have left.
+        listen(d.clone(), listener.clone(), waiting.clone());
+        waiting.fetch_add(1, SeqCst);
+    }
+}
+
+/// Serve one request after another. Whoever accepts a request also runs it, which saves
+/// starting a thread for each. There is always another thread left to accept the next.
+fn listen(d: Arc<Daemon>, listener: Arc<UnixListener>, waiting: Arc<AtomicUsize>) {
+    loop {
+        let conn = listener.accept();
+        if waiting.fetch_sub(1, SeqCst) == 1 {
+            waiting.fetch_add(1, SeqCst);
+            let (d, l, w) = (d.clone(), listener.clone(), waiting.clone());
+            std::thread::spawn(move || listen(d, l, w));
+        }
+        if let Ok((s, _)) = conn {
+            d.answer(s);
+        }
+        if waiting.fetch_add(1, SeqCst) >= LISTENERS {
+            waiting.fetch_sub(1, SeqCst);
+            return;
+        }
     }
 }

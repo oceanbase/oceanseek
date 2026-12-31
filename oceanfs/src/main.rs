@@ -96,11 +96,12 @@ fn serve(s: &Settings) -> Result<(), String> {
     Ok(())
 }
 
-/// Connect to a daemon that will serve us. One that is just starting or ending may
-/// hold the socket without serving it, so a daemon greets first. Without a greeting the
-/// request was never sent, and trying again cannot run it twice.
-fn greeted(sock: &Path) -> std::io::Result<UnixStream> {
+/// Send a request to a daemon that will serve it. One that is just starting or ending may
+/// hold the socket without serving it, so a daemon confirms a request before running it.
+/// Without this byte the request never ran, and trying again cannot run it twice.
+fn accepted(sock: &Path, req: &[u8]) -> std::io::Result<UnixStream> {
     let mut c = UnixStream::connect(sock)?;
+    daemon::write_frame(&mut c, req)?;
     c.read_exact(&mut [0])?;
     Ok(c)
 }
@@ -130,12 +131,13 @@ fn spawn(s: &Settings) -> Result<Child, String> {
     cmd.spawn().map_err(|e| format!("cannot start the OceanFS daemon: {e}"))
 }
 
-fn connect(s: &Settings) -> Result<UnixStream, String> {
+/// Hand a request to the daemon, starting it if needed.
+fn send(s: &Settings, req: &[u8]) -> Result<UnixStream, String> {
     let sock = s.file("sock");
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut child: Option<Child> = None;
     loop {
-        let e = match greeted(&sock) {
+        let e = match accepted(&sock, req) {
             Ok(c) => return Ok(c),
             Err(e) => e,
         };
@@ -193,9 +195,8 @@ fn run() -> Result<(), String> {
         return Err("a branch name is 1 to 200 bytes without '/' or control characters".into());
     }
     let settings = Settings::read()?;
-    let mut s = connect(&settings)?;
     let req: Vec<&[u8]> = req.iter().map(|a| a.as_bytes()).collect();
-    daemon::write_frame(&mut s, &req.join(&0)).map_err(|e| e.to_string())?;
+    let mut s = send(&settings, &req.join(&0))?;
     let reply = daemon::read_frame(&mut s)
         .map_err(|e| format!("lost the OceanFS daemon ({e}); see {}", settings.file("log").display()))?;
     match reply.split_first() {
