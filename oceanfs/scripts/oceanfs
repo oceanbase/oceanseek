@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# OceanFS convenience entrypoint for evaluators.
+#
+# Locates oceanfs/target/release/oceanfs, building it with `cargo build --release`
+# in the oceanfs/ directory if the binary is missing, then execs it with all
+# arguments and inherited environment variables unchanged, including:
+#   OCEANFS_STORAGE_MODE (cow default, or fork-db)
+#   OCEANFS_DATABASE     (single pre-created database for cow mode)
+#   OCEANFS_HOST, OCEANFS_PORT, OCEANFS_USER, OCEANFS_PASSWORD,
+#   OCEANFS_DB_PREFIX, OCEANFS_STATE_DIR
+#   OCEANFS_LOB_INROW_THRESHOLD, OCEANFS_LOB_INTABLE_THRESHOLD,
+#   OCEANFS_IMPORT_WORKERS, OCEANFS_POOL_MAX_CONNS
+#
+# Optional override: OCEANFS_BIN=/path/to/binary (skips the auto-build check).
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+OCEANFS_DIR="${OCEANFS_DIR:-$(cd -- "$SCRIPT_DIR/.." && pwd)}"
+BIN="${OCEANFS_BIN:-$OCEANFS_DIR/target/release/oceanfs}"
+
+if [[ ! -x "$BIN" ]]; then
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "oceanfs: binary not found at $BIN and cargo is not installed" >&2
+    exit 1
+  fi
+  if [[ ! -f "$OCEANFS_DIR/Cargo.toml" ]]; then
+    echo "oceanfs: Cargo.toml not found in $OCEANFS_DIR" >&2
+    exit 1
+  fi
+  echo "oceanfs: release binary missing; running cargo build --release in $OCEANFS_DIR ..." >&2
+  (cd "$OCEANFS_DIR" && cargo build --release) >&2
+  if [[ ! -x "$BIN" ]]; then
+    echo "oceanfs: build completed but $BIN is not executable" >&2
+    exit 1
+  fi
+fi
+
+exec "$BIN" "$@"
