@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard};
+use std::time::{Duration, Instant};
 
 use libc::{EEXIST, EFBIG, EINVAL, EIO, EISDIR, ENAMETOOLONG, ENOENT, ENOTDIR, ENOTEMPTY, EPERM};
 
@@ -415,6 +416,18 @@ impl Volume {
         Err(EIO)
     }
 
+    /// Slow down a writer that is ahead of the committer. During an outage, a write waits for up
+    /// to ten minutes, as it would on a network file system.
+    fn wait_for_space(&self) -> Result<()> {
+        let start = Instant::now();
+        while let Err(e) = self.flush() {
+            if self.engine.failed.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(600) {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
     pub fn write(&self, ino: u64, offset: u64, data: &[u8]) -> Result<()> {
         self.splice(ino, offset, data.len() as u64, Some(data), true)
     }
@@ -509,7 +522,7 @@ impl Volume {
             if missing.is_empty() {
                 self.engine.mark_garbage();
                 let full = self.live().dirty.bytes > DIRTY_LIMIT;
-                return if full { self.flush() } else { Ok(()) };
+                return if full { self.wait_for_space() } else { Ok(()) };
             }
             for loc in missing {
                 if let Some(data) = self.engine.content(loc).map_err(|_| EIO)? {
