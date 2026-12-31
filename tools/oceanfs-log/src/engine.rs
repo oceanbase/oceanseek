@@ -509,7 +509,8 @@ impl Engine {
                 chunks.set(m.index, Chunk::Stored(m.loc));
             }
         }
-        if !full && !(dirty.inodes.is_empty() && dirty.names.is_empty() && chunks.is_empty() && dirty.cuts.is_empty()) {
+        let clean = dirty.inodes.is_empty() && dirty.names.is_empty() && chunks.is_empty() && dirty.cuts.is_empty();
+        if !full && !clean {
             out.select(branch.id);
             for ino in &dirty.inodes {
                 match tree.get(*ino) {

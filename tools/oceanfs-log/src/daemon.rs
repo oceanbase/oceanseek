@@ -412,6 +412,8 @@ impl Daemon {
         if is_stop || useless {
             std::process::exit(0);
         }
+        // The caller waits for the end of the stream.
+        drop(stream);
         // Refill after the caller has had time to use the mount.
         if args[0] == b"mount" {
             std::thread::sleep(Duration::from_millis(100));

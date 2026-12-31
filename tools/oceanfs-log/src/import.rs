@@ -50,10 +50,12 @@ struct Scan {
     owner: Option<(u32, u32)>,
 }
 
+type Worker = std::thread::JoinHandle<(Vec<(u64, Inode)>, Option<Pack>)>;
+
 /// An import whose workers are running.
 pub struct Import {
     scan: Arc<Scan>,
-    workers: Vec<std::thread::JoinHandle<(Vec<(u64, Inode)>, Option<Pack>)>>,
+    workers: Vec<Worker>,
     full: Receiver<Pack>,
 }
 
@@ -140,7 +142,7 @@ impl Import {
 impl Scan {
     fn inode(&self, meta: &fs::Metadata) -> Inode {
         let (uid, gid) = self.owner.unwrap_or((meta.uid(), meta.gid()));
-        let mut inode = Inode::new(meta.mode() as u32, uid, gid);
+        let mut inode = Inode::new(meta.mode(), uid, gid);
         inode.rdev = meta.rdev() as u32;
         inode.mtime = meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec());
         inode.ctime = inode.mtime;

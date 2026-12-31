@@ -433,7 +433,7 @@ fn random_step(random: &mut Random, disk: &Disk, model: &mut Model) {
             assert_eq!(disk.mkdir(&path).map(drop), expected);
             model.entry(path).or_insert(None);
         }
-        (3 | 4 | 5, Some(file)) => {
+        (3..=5, Some(file)) => {
             let data = model.get_mut(&file).unwrap().as_mut().unwrap();
             let offset = random.below(data.len() as u64 + 70_000) as usize;
             let len = random.below(90_000) as usize + 1;
