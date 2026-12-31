@@ -68,7 +68,7 @@ the same record. A fork is therefore one single-statement transaction, even whil
 being written.
 
 **Content** is split into 64 KiB chunks, compressed with LZ4 and collected in packs of up to
-1 MiB, which are never modified. Workspaces share packs. A change writes only the affected chunks.
+1.9 MB, which are never modified. Workspaces share packs. A change writes only the affected chunks.
 
 **Mounting.** With root privileges and Linux 5.2 or later, the daemon keeps two FUSE mounts ready
 that are not attached to any path. Their protocol handshake is already done, and `mount` only moves

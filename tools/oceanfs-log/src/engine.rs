@@ -19,8 +19,9 @@ use crate::record::{self, Image, Images, Writer};
 use crate::store::{Pack, Store, StoreError};
 use crate::tree::*;
 
-/// Target size of a content pack.
-pub const PACK: usize = 1024 * 1024;
+/// Target size of a content pack. It fits into one row, and OceanSeek takes in few large rows
+/// faster than many small ones.
+pub const PACK: usize = 1900 * 1024;
 /// Packs up to this total size travel in the same statement as their log record.
 const INLINE: usize = 3 * 1024 * 1024;
 /// How long the committer gathers changes when nobody waits for them.
