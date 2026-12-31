@@ -3,7 +3,8 @@
 
     OCEANFS_BIN=... python3 tests/bench.py [files] [result.json]
 
-Set STORAGE_CMD to a shell command that prints the bytes used by the database.
+Set STORAGE_CMD to a shell command that prints the bytes used by the database, and
+SETTLE_CMD to one that makes it write buffered data to storage first.
 """
 import hashlib, json, os, random, shutil, statistics, subprocess, sys, tempfile, time
 
@@ -38,8 +39,11 @@ def storage():
     if not cmd:
         return None
     read = lambda: int(subprocess.run(cmd, shell=True, capture_output=True, text=True, check=True).stdout.split()[0])
+    if os.environ.get("SETTLE_CMD"):
+        subprocess.run(os.environ["SETTLE_CMD"], shell=True, check=True, capture_output=True)
+        time.sleep(5)
     last = read()
-    for _ in range(12):
+    for _ in range(24):
         time.sleep(5)
         now = read()
         if abs(now - last) < 65536:
