@@ -42,7 +42,26 @@ pub struct Daemon {
     /// Branch names with an operation in progress.
     busy: Mutex<HashSet<Vec<u8>>>,
     idle: Condvar,
-    last_used: Mutex<Instant>,
+    gate: Mutex<Gate>,
+    left: Condvar,
+}
+
+/// Decides whether requests are still served, so that none is cut off by an exit.
+struct Gate {
+    active: usize,
+    closing: bool,
+    last_used: Instant,
+}
+
+struct Entered<'a>(&'a Daemon);
+
+impl Drop for Entered<'_> {
+    fn drop(&mut self) {
+        let mut g = self.0.gate.lock().unwrap();
+        g.active -= 1;
+        g.last_used = Instant::now();
+        self.0.left.notify_all();
+    }
 }
 
 #[derive(Default)]
@@ -106,11 +125,24 @@ fn umount(path: &Path, lazy: bool) -> std::io::Result<()> {
 }
 
 /// Whether the path is a mount whose daemon died.
+///
+/// `stat` may be answered from the kernel's cache, `statfs` always asks the daemon.
 fn is_stale(path: &Path) -> bool {
-    std::fs::metadata(path).is_err_and(|e| e.raw_os_error() == Some(libc::ENOTCONN))
+    let Ok(c) = CString::new(path.as_os_str().as_bytes()) else { return false };
+    let mut s = unsafe { std::mem::zeroed() };
+    unsafe { libc::statfs(c.as_ptr(), &mut s) != 0 && *libc::__errno_location() == libc::ENOTCONN }
 }
 
 impl Daemon {
+    fn enter(&self) -> Option<Entered<'_>> {
+        let mut g = self.gate.lock().unwrap();
+        if g.closing {
+            return None;
+        }
+        g.active += 1;
+        Some(Entered(self))
+    }
+
     fn claim(&self, name: &[u8]) -> Claim<'_> {
         let mut busy = self.busy.lock().unwrap();
         while !busy.insert(name.to_vec()) {
@@ -161,7 +193,7 @@ impl Daemon {
         if self.db.info(name)?.is_some() {
             return Err(format!("branch '{}' already exists", show(name)).into());
         }
-        let (id, tree) = import(&self.db, src, name)?;
+        let (id, tree) = import(&self.db, &self.cache, src, name)?;
         let n = tree.nodes.len() - 1;
         if let Some(info) = self.db.info(name)?.filter(|i| i.id == id) {
             self.remember(id, info.seq, tree);
@@ -321,7 +353,7 @@ impl Daemon {
     }
 
     fn handle(self: &Arc<Self>, args: &[Vec<u8>]) -> Res<String> {
-        self.db.ensure_schema()?;
+        self.db.ensure_schema(CONNECTIONS)?;
         self.db.warm(CONNECTIONS);
         self.prune();
         let path = |i: usize| Path::new(OsStr::from_bytes(&args[i]));
@@ -338,6 +370,9 @@ impl Daemon {
 
     /// Unmount everything and make it durable.
     fn shutdown(&self) {
+        let mut g = self.gate.lock().unwrap();
+        g.closing = true;
+        let _ = self.left.wait_timeout_while(g, Duration::from_secs(10), |g| g.active > 0);
         let all = std::mem::take(&mut *self.mounts.lock().unwrap());
         for m in all {
             if umount(&m.path, false).is_err() {
@@ -384,7 +419,8 @@ pub fn run(listener: UnixListener, db: Db, cache_bytes: usize) {
         warm: Mutex::default(),
         busy: Mutex::default(),
         idle: Condvar::new(),
-        last_used: Mutex::new(Instant::now()),
+        gate: Mutex::new(Gate { active: 0, closing: false, last_used: Instant::now() }),
+        left: Condvar::new(),
     });
 
     // Threads inherit this mask, so only the thread below sees the signals.
@@ -406,14 +442,15 @@ pub fn run(listener: UnixListener, db: Db, cache_bytes: usize) {
 
     let d2 = d.clone();
     std::thread::spawn(move || {
-        if d2.db.ensure_schema().is_ok() {
+        if d2.db.ensure_schema(CONNECTIONS).is_ok() {
             d2.reap(); // finish what an earlier process left behind
         }
         loop {
             std::thread::sleep(Duration::from_secs(60));
             d2.prune();
-            let quiet = d2.last_used.lock().unwrap().elapsed() > IDLE_EXIT;
-            if quiet && d2.mounts.lock().unwrap().is_empty() && d2.busy.lock().unwrap().is_empty() {
+            let mut g = d2.gate.lock().unwrap();
+            if g.active == 0 && g.last_used.elapsed() > IDLE_EXIT && d2.mounts.lock().unwrap().is_empty() {
+                g.closing = true;
                 std::process::exit(0);
             }
         }
@@ -423,8 +460,9 @@ pub fn run(listener: UnixListener, db: Db, cache_bytes: usize) {
         let d = d.clone();
         std::thread::spawn(move || {
             let mut s = s;
-            let Ok(req) = read_frame(&mut s) else { return };
-            *d.last_used.lock().unwrap() = Instant::now();
+            let Some(_entered) = d.enter() else { return };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            let Ok(req) = s.write_all(&[1]).and_then(|_| read_frame(&mut s)) else { return };
             let args: Vec<Vec<u8>> = req.split(|b| *b == 0).map(<[u8]>::to_vec).collect();
             let reply = match d.handle(&args) {
                 Ok(text) => [&[0], text.as_bytes()].concat(),

@@ -5,7 +5,7 @@
 //! name in the transaction that writes its metadata, so a failed import is never visible.
 
 use crate::branch::{now, OBJECT};
-use crate::db::{Db, Error, Res};
+use crate::db::{Cache, Db, Error, Res};
 use crate::tree::{pack, Chunk, Kind, Node, ObjRef, Tree, CHUNK, ROOT};
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
@@ -105,7 +105,7 @@ fn scan(root: &Path) -> Res<(Vec<Node>, Vec<Source>)> {
 }
 
 /// Returns the branch id and its image.
-pub fn import(db: &Arc<Db>, src: &Path, name: &[u8]) -> Res<(u64, Tree)> {
+pub fn import(db: &Arc<Db>, cache: &Cache, src: &Path, name: &[u8]) -> Res<(u64, Tree)> {
     let (nodes, files) = scan(src)?;
 
     let mut objects: Vec<Vec<Part>> = Vec::new();
@@ -151,6 +151,8 @@ pub fn import(db: &Arc<Db>, src: &Path, name: &[u8]) -> Res<(u64, Tree)> {
                     out.push((*ino, (p.off / CHUNK as u64) as u32, r));
                 }
                 db.put_object(branch, i as u64 + 1, 1, &pack(&buf))?;
+                let data = std::mem::replace(&mut buf, Vec::with_capacity(OBJECT));
+                cache.put((branch, i as u64 + 1), Arc::new(data));
             }
         };
         let done: Vec<_> = std::thread::scope(|s| {

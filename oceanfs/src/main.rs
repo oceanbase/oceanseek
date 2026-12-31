@@ -8,14 +8,14 @@ mod import;
 mod tree;
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
@@ -87,11 +87,16 @@ fn serve(s: &Settings) -> Result<(), String> {
     Ok(())
 }
 
-fn connect(s: &Settings) -> Result<UnixStream, String> {
-    let sock = s.file("sock");
-    if let Ok(c) = UnixStream::connect(&sock) {
-        return Ok(c);
-    }
+/// Connect to a daemon that will serve us. One that is just starting or ending may
+/// hold the socket without serving it, so a daemon greets first. Without a greeting the
+/// request was never sent, and trying again cannot run it twice.
+fn greeted(sock: &Path) -> std::io::Result<UnixStream> {
+    let mut c = UnixStream::connect(sock)?;
+    c.read_exact(&mut [0])?;
+    Ok(c)
+}
+
+fn spawn(s: &Settings) -> Result<Child, String> {
     // The socket gives access to the database, so only the owner may reach it.
     let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&s.dir);
     let meta = std::fs::metadata(&s.dir).map_err(|e| format!("{}: {e}", s.dir.display()))?;
@@ -113,16 +118,34 @@ fn connect(s: &Settings) -> Result<UnixStream, String> {
             Ok(())
         });
     }
-    cmd.spawn().map_err(|e| format!("cannot start the OceanFS daemon: {e}"))?;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    cmd.spawn().map_err(|e| format!("cannot start the OceanFS daemon: {e}"))
+}
+
+fn connect(s: &Settings) -> Result<UnixStream, String> {
+    let sock = s.file("sock");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut child: Option<Child> = None;
     loop {
-        match UnixStream::connect(&sock) {
+        let e = match greeted(&sock) {
             Ok(c) => return Ok(c),
-            Err(e) if Instant::now() > deadline => {
-                return Err(format!("the OceanFS daemon did not start ({e}); see {}", log_path.display()))
-            }
-            Err(_) => std::thread::sleep(Duration::from_micros(500)),
+            Err(e) => e,
+        };
+        let failed = |why: String| format!("the OceanFS daemon did not start ({why}); see {}", s.file("log").display());
+        if Instant::now() > deadline {
+            return Err(failed(e.to_string()));
         }
+        let mut pause = Duration::from_micros(500);
+        match child.as_mut().map(Child::try_wait) {
+            Some(Ok(None)) => {}
+            Some(Ok(Some(status))) if !status.success() => return Err(failed(status.to_string())),
+            // It found another daemon in charge, which is starting or about to end.
+            Some(_) => {
+                pause = Duration::from_millis(5);
+                child = Some(spawn(s)?);
+            }
+            None => child = Some(spawn(s)?),
+        }
+        std::thread::sleep(pause);
     }
 }
 

@@ -4,6 +4,7 @@ use crate::tree::{pack, unpack, ObjRef, Tree};
 use mysql::prelude::Queryable;
 use mysql::{Conn, OptsBuilder};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -102,6 +103,8 @@ pub struct Db {
     opts: OptsBuilder,
     database: String,
     pool: Mutex<Vec<Conn>>,
+    /// Connections being opened.
+    opening: AtomicUsize,
     ready: Mutex<bool>,
     retry: Duration,
 }
@@ -129,6 +132,7 @@ impl Db {
             opts,
             database: database.into(),
             pool: Mutex::new(Vec::new()),
+            opening: AtomicUsize::new(0),
             ready: Mutex::new(false),
             retry: Duration::from_secs(60),
         }
@@ -139,21 +143,22 @@ impl Db {
     }
 
     /// Create the database and tables on first use.
-    pub fn ensure_schema(&self) -> Res<()> {
+    pub fn ensure_schema(self: &Arc<Self>, connections: usize) -> Res<()> {
         let mut ready = self.ready.lock().unwrap();
         if *ready {
             return Ok(());
         }
-        let mut conn = match self.connect() {
-            // An evaluator may hand us an existing database without CREATE privileges on
-            // others, so only create it when it is really missing.
+        let mut conn = Conn::new(self.opts.clone())?;
+        let name = format!("`{}`", self.database.replace('`', "``"));
+        match conn.query_drop(format!("USE {name}")).map_err(Error::from) {
+            // The user may lack the privilege to create databases, so only try when needed.
             Err(e) if e.code == UNKNOWN_DATABASE => {
-                let mut c = Conn::new(self.opts.clone())?;
-                c.query_drop(format!("CREATE DATABASE IF NOT EXISTS `{}`", self.database.replace('`', "``")))?;
-                self.connect()?
+                conn.query_drop(format!("CREATE DATABASE IF NOT EXISTS {name}"))?;
+                conn.query_drop(format!("USE {name}"))?;
             }
             other => other?,
-        };
+        }
+        self.warm(connections - 1); // ready by the time the tables are
         let have: Vec<String> = conn.query("SHOW TABLES LIKE 'ofs\\_%'")?;
         if have.len() < SCHEMA.len() {
             for sql in SCHEMA {
@@ -167,12 +172,14 @@ impl Db {
 
     /// Open connections ahead of use: a handshake costs far more than a commit.
     pub fn warm(self: &Arc<Self>, n: usize) {
-        for _ in self.pool.lock().unwrap().len()..n {
+        let pool = self.pool.lock().unwrap();
+        for _ in pool.len() + self.opening.load(Relaxed)..n {
+            self.opening.fetch_add(1, Relaxed);
             let db = self.clone();
             std::thread::spawn(move || {
-                if let Ok(c) = db.connect() {
-                    db.pool.lock().unwrap().push(c);
-                }
+                let c = db.connect();
+                db.pool.lock().unwrap().extend(c);
+                db.opening.fetch_sub(1, Relaxed);
             });
         }
     }

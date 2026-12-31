@@ -377,6 +377,28 @@ def repeated_crashes(e):
 
 
 @test
+def commands_right_after_exit(e):
+    """A command issued while the previous daemon is still going away is served by the next."""
+    e.load(files=5)
+    m = e.mount("main")
+    put(f"{m}/big", b"0123456789abcdef" * (120 << 16))
+    e.umount(m)
+    for i in range(12):
+        m = e.mount("main")
+        assert len(get(f"{m}/big")) == 120 << 20  # a large process takes longer to go away
+        for j in range(i):
+            assert get(f"{m}/r{j}") == b"%d" % j * 100_000
+        put(f"{m}/r{i}", b"%d" % i * 100_000)
+        if i % 3 == 0:
+            os.sync()
+            os.kill(daemon_pid(), signal.SIGKILL)  # do not wait, and leave the mount behind
+        else:
+            e.umount(m)
+            os.kill(daemon_pid(), signal.SIGKILL) if i % 3 == 1 else stop_daemon()
+    e.mount("main")
+
+
+@test
 def random_operations(e):
     """The same random operations on OceanFS and on a local directory stay identical,
     across remounts, and every fork keeps the state it was taken from."""
