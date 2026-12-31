@@ -49,9 +49,10 @@ impl From<mysql::Error> for Error {
     fn from(e: mysql::Error) -> Self {
         let msg = format!("OceanSeek: {e}");
         match e {
-            // Deadlock, lock wait, statement timeout, leader change, rolled-back transaction.
+            // Bad data or value, constraint, access denied, syntax or unknown name. Anything
+            // else is the server's own trouble and may pass: deadlock, timeout, still starting.
             mysql::Error::MySqlError(s) => {
-                let transient = matches!(s.code, 1205 | 1213 | 4012 | 4038 | 6002);
+                let transient = !["0A", "21", "22", "23", "28", "42"].iter().any(|c| s.state.starts_with(c));
                 Error { msg, code: s.code, transient }
             }
             mysql::Error::IoError(_) | mysql::Error::CodecError(_) | mysql::Error::DriverError(_) => {
@@ -66,6 +67,14 @@ pub const DUPLICATE: u16 = 1062;
 /// The journal row to fork from has been compacted away: look at the source again.
 const MOVED: u16 = 1;
 const UNKNOWN_DATABASE: u16 = 1049;
+
+/// How long a command waits for a server that restarts or is out of reach.
+const RETRY: Duration = Duration::from_secs(60);
+/// The same for contents and changes of mounted branches, where giving up loses data.
+const RETRY_DATA: Duration = Duration::from_secs(600);
+/// The same if this process has never reached the server: the address may be wrong.
+const RETRY_FIRST: Duration = Duration::from_secs(15);
+const MAX_DELAY: Duration = Duration::from_secs(1);
 
 const SCHEMA: [&str; 3] = [
     "CREATE TABLE IF NOT EXISTS ofs_branch (
@@ -106,7 +115,6 @@ pub struct Db {
     /// Connections being opened.
     opening: AtomicUsize,
     ready: Mutex<bool>,
-    retry: Duration,
 }
 
 pub fn hex(b: &[u8]) -> String {
@@ -134,7 +142,6 @@ impl Db {
             pool: Mutex::new(Vec::new()),
             opening: AtomicUsize::new(0),
             ready: Mutex::new(false),
-            retry: Duration::from_secs(60),
         }
     }
 
@@ -144,10 +151,21 @@ impl Db {
 
     /// Create the database and tables on first use.
     pub fn ensure_schema(self: &Arc<Self>, connections: usize) -> Res<()> {
+        let started = Instant::now();
         let mut ready = self.ready.lock().unwrap();
-        if *ready {
-            return Ok(());
+        while !*ready {
+            match self.create_schema(connections) {
+                Ok(()) => *ready = true,
+                Err(e) if e.transient && started.elapsed() < if e.code == 0 { RETRY_FIRST } else { RETRY } => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                r => return r,
+            }
         }
+        Ok(())
+    }
+
+    fn create_schema(self: &Arc<Self>, connections: usize) -> Res<()> {
         let mut conn = Conn::new(self.opts.clone())?;
         let name = format!("`{}`", self.database.replace('`', "``"));
         match conn.query_drop(format!("USE {name}")).map_err(Error::from) {
@@ -166,7 +184,6 @@ impl Db {
             }
         }
         self.pool.lock().unwrap().push(conn);
-        *ready = true;
         Ok(())
     }
 
@@ -186,14 +203,19 @@ impl Db {
 
     /// Run `f` on a pooled connection, repeating it on transient failures.
     /// `f` must be safe to repeat even if an earlier attempt did commit.
-    pub fn run<T>(&self, mut f: impl FnMut(&mut Conn) -> Res<T>) -> Res<T> {
+    fn run<T>(&self, f: impl FnMut(&mut Conn) -> Res<T>) -> Res<T> {
+        self.run_for(RETRY, f)
+    }
+
+    fn run_for<T>(&self, limit: Duration, mut f: impl FnMut(&mut Conn) -> Res<T>) -> Res<T> {
         let started = Instant::now();
         let mut delay = Duration::from_millis(5);
         loop {
             let pooled = self.pool.lock().unwrap().pop();
             let r = match pooled {
                 Some(c) => Ok(c),
-                None => self.connect(),
+                // The same login has worked before, so any refusal is a matter of time.
+                None => self.connect().map_err(|e| Error { transient: true, ..e }),
             }
             .and_then(|mut c| {
                 let r = f(&mut c);
@@ -204,9 +226,16 @@ impl Db {
                 r
             });
             match r {
-                Err(e) if e.transient && started.elapsed() < self.retry => {
+                Err(e) if e.transient && started.elapsed() < limit => {
+                    if e.code == 0 {
+                        // The other idle connections are most likely dead too.
+                        let _dead = std::mem::take(&mut *self.pool.lock().unwrap());
+                    }
                     std::thread::sleep(delay);
-                    delay = (delay * 2).min(Duration::from_secs(1));
+                    if delay < MAX_DELAY && delay * 2 >= MAX_DELAY {
+                        eprintln!("waiting for the database: {e}");
+                    }
+                    delay = (delay * 2).min(MAX_DELAY);
                 }
                 r => return r,
             }
@@ -326,7 +355,7 @@ impl Db {
     }
 
     pub fn put_object(&self, branch: u64, id: u64, seq: u64, stored: &[u8]) -> Res<()> {
-        self.run(|c| Self::insert_owned(c, "ofs_object", "id", branch, id, seq, stored))
+        self.run_for(RETRY_DATA, |c| Self::insert_owned(c, "ofs_object", "id", branch, id, seq, stored))
     }
 
     /// Atomically append journal rows after `seq`, with small objects they refer to.
@@ -344,7 +373,7 @@ impl Db {
     }
 
     fn tx<T>(&self, mut f: impl FnMut(&mut Conn) -> Res<T>) -> Res<T> {
-        self.run(|c| {
+        self.run_for(RETRY_DATA, |c| {
             c.query_drop("BEGIN")?;
             match f(c) {
                 Ok(v) => {
@@ -374,9 +403,8 @@ impl Db {
     }
 
     /// Replace the journal by a checkpoint and delete objects nothing refers to.
-    /// Everything a child forked from is kept. Returns the new last row.
+    /// Everything a child forked from is kept. `rows` are packed already. Returns the new last row.
     pub fn compact(&self, branch: u64, seq: u64, rows: &[Vec<u8>], live: &HashSet<u64>) -> Res<u64> {
-        let rows: Vec<Vec<u8>> = rows.iter().map(|r| pack(r)).collect();
         self.tx(|c| {
             c.query_drop(format!("SELECT id FROM ofs_branch WHERE id = {branch} FOR UPDATE"))?;
             let keep: Option<u64> =
@@ -465,7 +493,8 @@ impl Db {
     }
 
     fn get_object(&self, branch: u64, id: u64) -> Res<Option<Vec<u8>>> {
-        self.run(|c| Ok(c.exec_first("SELECT data FROM ofs_object WHERE branch = ? AND id = ?", (branch, id))?))
+        let sql = "SELECT data FROM ofs_object WHERE branch = ? AND id = ?";
+        self.run_for(RETRY_DATA, |c| Ok(c.exec_first(sql, (branch, id))?))
     }
 }
 

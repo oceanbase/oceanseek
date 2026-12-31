@@ -195,7 +195,9 @@ impl Branch {
             }
             drop(st);
             self.done.notify_all();
-            if c.rows > 1024 || c.bytes > 8 << 20 {
+            // A checkpoint costs as much as the tree is large, so large trees write fewer.
+            let nodes = self.lock().committed.nodes.len();
+            if c.rows > (nodes / 64).max(1024) || c.bytes > (nodes * 32).max(8 << 20) {
                 if let Err(e) = self.compact(c) {
                     // The journal stays valid, only longer. Try again after more changes.
                     eprintln!("branch {}: compaction failed: {e}", self.id);
@@ -275,7 +277,6 @@ impl Branch {
     }
 
     fn compact(&self, c: &mut Committer) -> Res<()> {
-        let _exclusive = self.maintenance.write().unwrap();
         // Only this thread advances `seq`, so the snapshot stays current throughout.
         let (tree, open, seq) = {
             let st = self.lock();
@@ -290,7 +291,9 @@ impl Branch {
                 }));
             }
         }
-        let seq = self.db.compact(self.id, seq, &tree.encode_all(), &live)?;
+        let rows: Vec<Vec<u8>> = tree.encode_all().iter().map(|r| pack(r)).collect();
+        let _exclusive = self.maintenance.write().unwrap();
+        let seq = self.db.compact(self.id, seq, &rows, &live)?;
         self.lock().seq = seq;
         c.rows = 0;
         c.bytes = 0;
