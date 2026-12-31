@@ -40,7 +40,7 @@ def storage():
         return None
     read = lambda: int(subprocess.run(cmd, shell=True, capture_output=True, text=True, check=True).stdout.split()[0])
     if os.environ.get("SETTLE_CMD"):
-        subprocess.run(os.environ["SETTLE_CMD"], shell=True, check=True, capture_output=True)
+        subprocess.run(os.environ["SETTLE_CMD"], shell=True, check=True)
         time.sleep(5)
     last = read()
     for _ in range(24):
