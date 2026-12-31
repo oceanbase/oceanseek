@@ -59,6 +59,8 @@ oceanfs drop trial
   holding the parent's journal position. Rows after that position are invisible to the child,
   so later changes cannot leak in, however long the child stays unmounted. The child
   starts from the parent's in-memory tree; without one it replays the journal.
+- **Mount** of a branch forked by the same daemon starts at once, while a query confirms that
+  no other host has changed the branch since. The command returns after both.
 - **Writes** are acknowledged once applied in memory. A committer continuously writes
   everything that changed as one transaction, so OceanSeek always holds a state that the file
   system really had. `fsync`, `fork` and `unmount` wait for it.
@@ -74,7 +76,7 @@ We measured both on OceanSeek 4.6.3.1 with `lab/probe.py` from
 [oceanfs-lab](https://github.com/Xiranwuxianxi/oceanfs-lab/actions/runs/52953808849), on three
 GitHub-hosted machines (4 vCPU, 16 GB). Values are the medians of each machine:
 
-| | `FORK DATABASE`, 3 tables | One transaction |
+| | `FORK DATABASE`, 3 tables | One inserted row |
 |---|---|---|
 | Fork (`FORK DATABASE` up to the first correct read) | 160 / 194 / 271 ms | 6.4 / 5.5 / 3.9 ms |
 | `DROP DATABASE` of a fork | 40 / 74 / 73 s | not needed |

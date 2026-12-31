@@ -297,6 +297,13 @@ impl Db {
         self.fork_with(&sql, 1, src, seq, name)
     }
 
+    /// Have the server compile the statement of `fork_mounted` before its first use, which
+    /// takes longer than running it. Branch 0 does not exist, so this creates nothing.
+    pub fn rehearse_fork(self: &Arc<Self>) {
+        let db = self.clone();
+        std::thread::spawn(move || drop(db.fork_mounted(0, 0, b"")));
+    }
+
     /// The same for any branch.
     ///
     /// The row lock orders this against compaction and drop, so the rows and objects

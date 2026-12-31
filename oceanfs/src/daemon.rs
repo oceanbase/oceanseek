@@ -174,6 +174,7 @@ impl Daemon {
         if self.db.info(name)?.is_some() {
             return Err(format!("branch '{}' already exists", show(name)).into());
         }
+        self.db.rehearse_fork(); // likely to come next
         let (id, tree) = import(&self.db, &self.cache, src, name)?;
         let n = tree.nodes.len() - 1;
         if let Some(info) = self.db.info(name)?.filter(|i| i.id == id) {
