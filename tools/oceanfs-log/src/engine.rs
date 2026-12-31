@@ -241,7 +241,8 @@ impl Engine {
             nonce: u64::from_le_bytes(nonce),
             failure: Mutex::new(None),
             failed: AtomicBool::new(false),
-            garbage: AtomicBool::new(false),
+            // An earlier process may have died during an import.
+            garbage: AtomicBool::new(seq > 0),
         });
         let committer = engine.clone();
         std::thread::Builder::new()

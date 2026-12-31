@@ -217,8 +217,11 @@ impl Daemon {
         }
         let import = Import::start(source, &self.ids)?;
         let engine = self.engine()?;
-        engine.create(name, || import.finish(&engine))?;
-        Ok(String::new())
+        let result = engine.create(name, || import.finish(&engine));
+        if result.is_err() {
+            engine.mark_garbage();
+        }
+        result.map(|_| String::new())
     }
 
     fn mount(self: &Arc<Daemon>, name: &str, path: &Path) -> Outcome {
