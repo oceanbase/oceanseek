@@ -31,6 +31,7 @@ pub fn is_stale(path: &Path) -> bool {
 mod linux {
     use super::*;
     use std::ffi::{CStr, CString};
+    use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::UnixStream;
@@ -175,9 +176,20 @@ mod linux {
         let mut command = fusermount();
         command.env("_FUSE_COMMFD", theirs.as_raw_fd().to_string());
         command.args(["-o", "nosuid,nodev,fsname=oceanfs,subtype=oceanfs", "--"]).arg(path);
-        run(&mut command).map_err(|e| io::Error::other(format!("fusermount3: {e}")))?;
+        let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
         drop(theirs);
-        Ok(Device { fd: receive(&ours)?, detached: None })
+        // The device arrives once the mount exists. The end of the helper need not be awaited.
+        let received = receive(&ours);
+        if received.is_ok() {
+            std::thread::spawn(move || child.wait_with_output());
+            return Ok(Device { fd: received?, detached: None });
+        }
+        let mut message = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut message);
+        }
+        let _ = child.wait();
+        Err(io::Error::other(format!("fusermount3: {}", message.trim())))
     }
 
     fn receive(socket: &UnixStream) -> io::Result<OwnedFd> {
