@@ -76,26 +76,26 @@ const RETRY_DATA: Duration = Duration::from_secs(600);
 const RETRY_FIRST: Duration = Duration::from_secs(15);
 const MAX_DELAY: Duration = Duration::from_secs(1);
 
-const SCHEMA: [&str; 3] = [
-    "CREATE TABLE IF NOT EXISTS ofs_branch (
+const SCHEMA: [(&str, &str); 3] = [
+    ("ofs_branch", "CREATE TABLE IF NOT EXISTS ofs_branch (
         id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
         name VARBINARY(255) NULL,
         parent BIGINT NOT NULL DEFAULT 0,
         fork_seq BIGINT NOT NULL DEFAULT 0,
         created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        UNIQUE KEY ofs_branch_name (name))",
-    "CREATE TABLE IF NOT EXISTS ofs_journal (
+        UNIQUE KEY ofs_branch_name (name))"),
+    ("ofs_journal", "CREATE TABLE IF NOT EXISTS ofs_journal (
         branch BIGINT NOT NULL,
         seq BIGINT NOT NULL,
         ckpt TINYINT NOT NULL,
         data LONGBLOB NOT NULL,
-        PRIMARY KEY (branch, seq))",
-    "CREATE TABLE IF NOT EXISTS ofs_object (
+        PRIMARY KEY (branch, seq))"),
+    ("ofs_object", "CREATE TABLE IF NOT EXISTS ofs_object (
         branch BIGINT NOT NULL,
         id BIGINT NOT NULL,
         seq BIGINT NOT NULL,
         data LONGBLOB NOT NULL,
-        PRIMARY KEY (branch, id))",
+        PRIMARY KEY (branch, id))"),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -185,8 +185,8 @@ impl Db {
         }
         self.warm(connections - 1); // ready by the time the tables are
         let have: Vec<String> = conn.query("SHOW TABLES LIKE 'ofs\\_%'")?;
-        if have.len() < SCHEMA.len() {
-            for sql in SCHEMA {
+        for (table, sql) in SCHEMA {
+            if !have.iter().any(|t| t == table) {
                 conn.query_drop(sql)?;
             }
         }
