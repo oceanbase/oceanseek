@@ -45,30 +45,35 @@ Id find_workspace(Database &db, std::string_view name)
   return number(rows.front()[0]);
 }
 
-void fork_workspace(Database &db, std::string_view from, std::string_view name)
+Id fork_workspace(Database &db, std::string_view from, std::string_view name)
 {
   validate_name(from);
   validate_name(name);
-  Transaction tx(db);
-  auto rows = db.query("SELECT workspace,head,next_inode FROM ofs_workspace WHERE name=" + hex(from) +
-                       " FOR UPDATE");
-  if (rows.empty()) {
+  // One autocommitted statement locks the same source row as a write.
+  // Pin its head in the child. Only the first subsequent write needs to
+  // advance the parent, even if many siblings share this cutoff.
+  const Id child = random_id();
+  db.query("INSERT INTO ofs_workspace(workspace,name,source_id,cutoff,head,next_inode) SELECT " +
+           to_string(child) + "," + hex(name) + ",workspace,head,head+1,next_inode FROM ofs_workspace "
+           "WHERE name=" + hex(from) + " FOR UPDATE");
+  if (db.affected_rows() != 1) {
     throw std::runtime_error("source workspace not found");
   }
-  const Row &r = rows.front();
-  // All mutations lock this row. Both branches start above the frozen head,
-  // making epochs strictly increasing along each visible ancestry chain.
-  // Siblings can use the same epoch because neither sees the other's rows.
-  db.query("INSERT INTO ofs_workspace(workspace,name,source_id,cutoff,head,next_inode) VALUES (" +
-           to_string(random_id()) + "," + hex(name) + "," + r[0] + "," + r[1] + "," + r[1] + "+1," + r[2] + ")");
-  db.query("UPDATE ofs_workspace SET head=head+1 WHERE workspace=" + r[0]);
-  tx.commit();
+  return child;
 }
 
 void purge_rows(Database &db, Id workspace)
 {
+  // A large tree can exceed the per-statement timeout even on local storage.
+  // Keep the caller's transaction and workspace lock across all batches so
+  // a failed drop can never leave a visible, partially reclaimed workspace.
+  constexpr uint64_t batch = 2048;
   for (auto table : {"ofs_block", "ofs_edge", "ofs_inode", "ofs_workspace"}) {
-    db.query("DELETE FROM " + std::string(table) + " WHERE workspace=" + to_string(workspace));
+    const auto sql = "DELETE FROM " + std::string(table) + " WHERE workspace=" +
+                     to_string(workspace) + " LIMIT " + to_string(batch);
+    do {
+      db.query(sql);
+    } while (db.affected_rows() == batch);
   }
 }
 
@@ -87,9 +92,13 @@ void drop_workspace(Database &db, Id workspace, std::string_view name)
   while (workspace != 0) {
     auto parent = db.query("SELECT source_id FROM ofs_workspace WHERE workspace=" + to_string(workspace) +
                            " AND name IS NULL FOR UPDATE");
+    // The locked parent excludes new forks. Never lock downwards here:
+    // another drop can hold a sibling while waiting for this same parent.
+    // Its uncommitted deletion remains visible as a live reference until
+    // it gets the parent lock and repeats this check under READ COMMITTED.
     if (parent.empty() ||
         !db.query("SELECT workspace FROM ofs_workspace WHERE source_id=" + to_string(workspace) +
-                  " LIMIT 1 FOR UPDATE").empty()) {
+                  " LIMIT 1").empty()) {
       break;
     }
     purge_rows(db, workspace);

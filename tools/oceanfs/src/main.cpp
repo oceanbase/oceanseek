@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "store.h"
+#include "dispatch.h"
 
 #include <iostream>
 
@@ -16,8 +17,10 @@ int main(int argc, char **argv)
       Database db;
       import_tree(db, argv[2], argv[3]);
     } else if (command == "fork" && argc == 4) {
-      Database db;
-      fork_workspace(db, argv[2], argv[3]);
+      if (!try_fork(argv[2], argv[3])) {
+        Database db;
+        fork_workspace(db, argv[2], argv[3]);
+      }
     } else if (command == "list" && argc == 2) {
       Database db;
       list_workspaces(db);

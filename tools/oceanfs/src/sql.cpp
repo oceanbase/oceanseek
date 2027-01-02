@@ -41,32 +41,36 @@ SqlError::SqlError(unsigned error)
     : std::runtime_error("OceanSeek error " + std::to_string(error)), code(error)
 {}
 
-Database::Database() : db_(mysql_init(nullptr), mysql_close), statement_(nullptr, mysql_stmt_close)
+void Database::connect()
 {
+  if (db_) return;
+  std::unique_ptr<MYSQL, decltype(&mysql_close)> pending(mysql_init(nullptr), mysql_close);
   const auto port = number(setting("OCEANFS_PORT", "2881"));
   const auto *database = setting("OCEANFS_DATABASE", nullptr);
   if (!database || port == 0 || port > 65535) {
     throw std::runtime_error("select a dedicated database with OCEANFS_DATABASE and check OCEANFS_PORT");
   }
-  if (!db_) {
+  if (!pending) {
     throw std::bad_alloc();
   }
   unsigned int connect_timeout = 5, io_timeout = 60, local_files = 0;
   my_bool reconnect = 0;
-  mysql_options(db_.get(), MYSQL_OPT_CONNECT_TIMEOUT, &connect_timeout);
-  mysql_options(db_.get(), MYSQL_OPT_READ_TIMEOUT, &io_timeout);
-  mysql_options(db_.get(), MYSQL_OPT_WRITE_TIMEOUT, &io_timeout);
-  mysql_options(db_.get(), MYSQL_OPT_LOCAL_INFILE, &local_files);
-  mysql_options(db_.get(), MYSQL_OPT_RECONNECT, &reconnect);
-  if (!mysql_real_connect(db_.get(), setting("OCEANFS_HOST", "127.0.0.1"),
+  mysql_options(pending.get(), MYSQL_OPT_CONNECT_TIMEOUT, &connect_timeout);
+  mysql_options(pending.get(), MYSQL_OPT_READ_TIMEOUT, &io_timeout);
+  mysql_options(pending.get(), MYSQL_OPT_WRITE_TIMEOUT, &io_timeout);
+  mysql_options(pending.get(), MYSQL_OPT_LOCAL_INFILE, &local_files);
+  mysql_options(pending.get(), MYSQL_OPT_RECONNECT, &reconnect);
+  if (!mysql_real_connect(pending.get(), setting("OCEANFS_HOST", "127.0.0.1"),
                           setting("OCEANFS_USER", "root"), setting("OCEANFS_PASSWORD", ""),
                           database, static_cast<unsigned>(port), nullptr, 0)) {
-    throw SqlError(mysql_errno(db_.get()));
+    throw SqlError(mysql_errno(pending.get()));
   }
+  db_ = std::move(pending);
 }
 
 Rows Database::query(const std::string &sql)
 {
+  connect();
   MYSQL *mysql = db_.get();
   if (mysql_real_query(mysql, sql.data(), sql.size()) != 0) {
     throw SqlError(mysql_errno(mysql));
@@ -97,12 +101,13 @@ void Database::put_blocks(std::vector<Block> &blocks)
   if (blocks.empty()) {
     return;
   }
+  connect();
   if (!statement_ || prepared_count_ != blocks.size()) {
-    std::string sql = "INSERT INTO ofs_block(workspace,inode,part,epoch,payload) VALUES ";
+    std::string sql = "INSERT INTO ofs_block(workspace,inode,part,epoch,payload,patch_offset) VALUES ";
     for (size_t i = 0; i < blocks.size(); ++i) {
-      sql += i == 0 ? "(?,?,?,?,?)" : ",(?,?,?,?,?)";
+      sql += i == 0 ? "(?,?,?,?,?,?)" : ",(?,?,?,?,?,?)";
     }
-    sql += " ON DUPLICATE KEY UPDATE payload=VALUES(payload)";
+    sql += " ON DUPLICATE KEY UPDATE payload=VALUES(payload),patch_offset=VALUES(patch_offset)";
     statement_.reset(mysql_stmt_init(db_.get()));
     prepared_count_ = 0;
     if (!statement_) {
@@ -113,7 +118,7 @@ void Database::put_blocks(std::vector<Block> &blocks)
     }
     prepared_count_ = blocks.size();
   }
-  std::vector<MYSQL_BIND> args(5 * blocks.size());
+  std::vector<MYSQL_BIND> args(6 * blocks.size());
   size_t i = 0;
   for (auto &block : blocks) {
     for (Id *field : {&block.workspace, &block.inode, &block.part, &block.epoch}) {
@@ -127,6 +132,9 @@ void Database::put_blocks(std::vector<Block> &blocks)
     arg.buffer = block.bytes.data();
     arg.buffer_length = block.bytes.size();
     arg.length = &arg.buffer_length;
+    auto &patch = args[i++];
+    patch.buffer_type = MYSQL_TYPE_LONG;
+    patch.buffer = &block.patch_offset;
   }
   if (mysql_stmt_bind_param(statement_.get(), args.data()) || mysql_stmt_execute(statement_.get())) {
     throw SqlError(mysql_stmt_errno(statement_.get()));
@@ -134,9 +142,20 @@ void Database::put_blocks(std::vector<Block> &blocks)
   blocks.clear();
 }
 
+void Database::begin()
+{
+  // Child probes need a fresh committed view *after* locking their parent.
+  // Configure this once, only on connections that start transactions.
+  if (!isolation_set_) {
+    query("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    isolation_set_ = true;
+  }
+  query("START TRANSACTION");
+}
+
 Transaction::Transaction(Database &db) : db_(db)
 {
-  db_.query("START TRANSACTION");
+  db_.begin();
 }
 
 Transaction::~Transaction()

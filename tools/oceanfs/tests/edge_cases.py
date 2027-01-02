@@ -5,13 +5,42 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
 import random
+import subprocess
 import sys
 import threading
+from unittest.mock import patch
 
 from verify import Lab, check, fixture
 
 
+def unattended_mount(lab, name, parent):
+    # Exercise the standalone daemon's readiness pipe with all standard
+    # streams closed. A real open file must still prevent unmount.
+    with patch.dict(os.environ, OCEANFS_NO_WARM='1'):
+        try:
+            subprocess.run(
+                ['sh', '-c', 'exec "$@" 0<&- 1>&- 2>&-', 'sh', lab.binary, 'mount', name, parent],
+                check=True, timeout=20,
+            )
+        finally:
+            if os.path.ismount(parent):
+                lab.active.add(parent)
+    check(parent in lab.active, 'mount returned without a live filesystem')
+    with (parent / 'config').open('rb') as handle:
+        lab.run('unmount', parent, fail=True)
+        check(os.path.ismount(parent) and handle.read() == b'\0route\xff', 'busy mount detached')
+    lab.unmount(parent)
+
+
 def invalid_inputs(lab, name, seed, parent):
+    if os.environ.get('OCEANFS_HOST') == 'localhost' and os.environ.get('MYSQL_UNIX_PORT'):
+        # A live daemon for the original endpoint must not service a request
+        # addressed to a different local socket with the same database name.
+        alternate = name + '-wrong-server'
+        with patch.dict(os.environ, MYSQL_UNIX_PORT=str(lab.base / 'missing.sock')):
+            lab.run('fork', name, alternate, fail=True)
+        check(alternate not in lab.listed(), 'fork reached the wrong server')
+        print('local socket isolation passed')
     (seed / 'starter').write_bytes(b'changed after import')
     lab.run('import', seed, name, fail=True)
     lab.run('fork', name, name, fail=True)
@@ -116,6 +145,83 @@ def simultaneous(lab, path, name):
     lab.drop(child)
 
 
+def snapshot_cache(lab, parent, name, expected):
+    child = name + '-cached'
+    trial = lab.base / 'cached'
+    data = parent / 'roads/data'
+    check(data.read_bytes() == expected, 'parent warm-up')
+    with data.open('r+b', buffering=0) as handle:
+        lab.fork(name, child)
+        os.pwrite(handle.fileno(), b'after', 65534)
+        data.rename(parent / 'moved')
+        data.write_bytes(b'reused path')
+        lab.mount(child, trial)
+        check((trial / 'roads/data').read_bytes() == expected, 'parent changed the fork')
+        check(not (trial / 'moved').exists(), 'rename crossed the snapshot')
+        lab.unmount(trial)
+        lab.drop(child)
+    data.unlink()
+    (parent / 'moved').rename(data)
+
+    # A standalone mount may write a pending child before the next warm mount.
+    before = data.read_bytes()
+    lab.fork(name, child)
+    with patch.dict(os.environ, OCEANFS_NO_WARM='1'):
+        lab.mount(child, trial)
+        with (trial / 'roads/data').open('r+b', buffering=0) as out:
+            os.pwrite(out.fileno(), b'cold', 100)
+        lab.unmount(trial)
+    lab.mount(child, trial)
+    check((trial / 'roads/data').read_bytes() == before[:100] + b'cold' + before[104:], 'stale mount')
+    lab.unmount(trial)
+    lab.drop(child)
+
+    # The name can even refer to a different identity by mount time.
+    lab.fork(name, child)
+    lab.drop(child)
+    with data.open('r+b', buffering=0) as out:
+        os.pwrite(out.fileno(), b'latest', 1)
+    with patch.dict(os.environ, OCEANFS_NO_WARM='1'):
+        lab.fork(name, child)
+    lab.mount(child, trial)
+    check((trial / 'roads/data').read_bytes() == data.read_bytes(), 'reused cached name')
+    lab.unmount(trial)
+    lab.drop(child)
+    data.write_bytes(expected)
+
+
+def deep_edits(lab, source, expected):
+    previous = source
+    path = lab.base / 'chain'
+    model = bytearray(expected)
+    for i in range(12):
+        name = f'{source}-depth-{i}'
+        lab.fork(previous, name)
+        if previous != source:
+            lab.drop(previous)
+        lab.mount(name, path)
+        data = path / 'roads/data'
+        check(data.read_bytes() == model, 'lost ancestor edits')
+        with data.open('r+b', buffering=0) as f:
+            for pos in (0, 1024 + i, 17, 65532, 65535, 131072 + i):
+                change = bytes([32 + i]) * 9
+                check(os.pwrite(f.fileno(), change, pos) == len(change), 'short write')
+                model[pos:pos + len(change)] = change
+            if i in (3, 7):
+                end = 65536 + (i - 3)
+                f.truncate(end)
+                f.truncate(len(model))
+                model[end:] = bytes(len(model) - end)
+        check(data.read_bytes() == model, 'partial writes or truncation')
+        lab.unmount(path)
+        previous = name
+    with patch.dict(os.environ, OCEANFS_NO_WARM='1'):
+        lab.mount(previous, path)
+        check((path / 'roads/data').read_bytes() == model, 'cold read after dropping ancestors')
+        lab.unmount(path)
+    lab.drop(previous)
+
+
 def main():
     lab = Lab(sys.argv[1])
     try:
@@ -123,9 +229,14 @@ def main():
         fixture(seed, 0)
         name = lab.prefix
         lab.import_project(seed, name)
+        unattended_mount(lab, name, parent)
         lab.mount(name, parent)
         invalid_inputs(lab, name, seed, parent)
         print('negative and concurrent mount checks passed')
+        expected = (seed / 'roads/data').read_bytes()
+        snapshot_cache(lab, parent, name, expected)
+        deep_edits(lab, name, expected)
+        print('cache invalidation, cold writes and 12 generations of byte patches passed')
         child, grandchild = name + '-c', name + '-g'
         lab.fork(name, child)
         point = lab.base / 'child'

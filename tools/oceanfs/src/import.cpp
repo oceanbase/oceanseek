@@ -15,7 +15,7 @@ static void ensure_schema(Database &db)
   db.query("CREATE TABLE IF NOT EXISTS ofs_workspace("
            "workspace BIGINT PRIMARY KEY,name VARBINARY(128) UNIQUE,"
            "source_id BIGINT NOT NULL,cutoff BIGINT NOT NULL,head BIGINT NOT NULL,"
-           "next_inode BIGINT NOT NULL,INDEX(source_id))");
+           "next_inode BIGINT NOT NULL,INDEX(source_id,cutoff))");
   db.query("CREATE TABLE IF NOT EXISTS ofs_inode("
            "workspace BIGINT NOT NULL,inode BIGINT NOT NULL,epoch BIGINT NOT NULL,"
            "parent BIGINT NOT NULL,mode INT NOT NULL,byte_length BIGINT NOT NULL,"
@@ -26,7 +26,7 @@ static void ensure_schema(Database &db)
            "epoch BIGINT NOT NULL,inode BIGINT NOT NULL,PRIMARY KEY(workspace,parent,name,epoch))");
   db.query("CREATE TABLE IF NOT EXISTS ofs_block("
            "workspace BIGINT NOT NULL,inode BIGINT NOT NULL,part BIGINT NOT NULL,"
-           "epoch BIGINT NOT NULL,payload MEDIUMBLOB NOT NULL,"
+           "epoch BIGINT NOT NULL,payload MEDIUMBLOB NOT NULL,patch_offset INT NOT NULL,"
            "PRIMARY KEY(workspace,inode,part,epoch))");
 }
 
@@ -75,7 +75,13 @@ static void verify(int fd, const struct stat &expected)
 // transaction lifetimes. Publishing one catalog row makes the tree visible.
 class Importer {
 public:
-  Importer(Database &db, Id workspace) : db_(db), workspace_(workspace) {}
+  Importer(Database &db, Id workspace) : db_(db), workspace_(workspace)
+  {
+    // Keep the same prepared statement for full batches even with mixed
+    // file sizes. Leave space for parameter headers and one final block.
+    const auto bytes = number(db.query("SELECT @@max_allowed_packet").at(0).at(0));
+    budget_ = std::min<Id>(bytes / 2, 8 * 1024 * 1024);
+  }
 
   Id import(const std::filesystem::path &path)
   {
@@ -116,7 +122,7 @@ private:
       }
       blocks_.push_back({workspace_, node.id, start / block_size, 1, std::move(data)});
       bytes_ += length;
-      if (blocks_.size() >= 128 || bytes_ >= 1024 * 1024) {
+      if (blocks_.size() >= 128 || bytes_ >= budget_) {
         db_.put_blocks(blocks_);
         bytes_ = 0;
       }
@@ -195,7 +201,7 @@ private:
       }
       edges_ += edge_values(workspace_, 1, node.parent, name, node.id);
     }
-    if (++count_ >= 128) {
+    if (++count_ >= 512 || inodes_.size() >= budget_ || edges_.size() >= budget_) {
       flush_metadata();
     }
   }
@@ -206,6 +212,7 @@ private:
   std::string inodes_;
   std::string edges_;
   size_t count_ = 0;
+  size_t budget_;
   size_t bytes_ = 0;
   std::vector<Block> blocks_;
 };

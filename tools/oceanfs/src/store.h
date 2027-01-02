@@ -4,6 +4,7 @@
 #include "sql.h"
 
 #include <filesystem>
+#include <map>
 #include <sys/stat.h>
 #include <unordered_map>
 
@@ -18,7 +19,7 @@ Id random_id();
 void validate_name(std::string_view name);
 Id find_workspace(Database &db, std::string_view name);
 void import_tree(Database &db, const std::filesystem::path &source, std::string_view name);
-void fork_workspace(Database &db, std::string_view from, std::string_view name);
+Id fork_workspace(Database &db, std::string_view from, std::string_view name);
 void drop_workspace(Database &db, Id workspace, std::string_view name);
 void purge_rows(Database &db, Id workspace);
 
@@ -48,11 +49,27 @@ int64_t nanos(timespec ts);
 std::string inode_values(Id workspace, Id epoch, const Node &node);
 std::string edge_values(Id workspace, Id epoch, Id parent, std::string_view name, Id inode);
 
-// A view has one writer (one local mount). Other workspaces can only
-// advance our head. The lineage and all ancestor cutoffs are immutable.
+// Entries are populated by ordinary reads. The SQL tables remain authoritative.
+struct ReadCache {
+  std::unordered_map<Id, Node> nodes;
+  std::map<std::pair<Id, std::string>, Id> names;
+  std::map<std::pair<Id, Id>, std::string> chunks;
+  size_t bytes = 0;
+};
+
+struct Snapshot {
+  Id child, parent, cutoff;
+  std::string scope;
+  std::shared_ptr<ReadCache> cache;
+};
+
+// A view has one writer (one local mount). Other workspaces can pin
+// its head. The lineage and all ancestor cutoffs are immutable.
 class View {
 public:
   View(Database &db, Id workspace, std::string_view name);
+  View(Database &db, const Snapshot &snapshot);
+  Snapshot snapshot(Id child);
   Node stat(Id inode);
   Node lookup(Id parent, std::string_view name);
   std::vector<Entry> entries(Id parent);
@@ -65,6 +82,7 @@ public:
 
 private:
   Id lookup_id(Id parent, std::string_view name);
+  void patch(Block &block, size_t offset);
   void resize(Node &node, Id length, Id epoch);
   void save(Id epoch, const Node &node);
   void link(Id epoch, Id parent, std::string_view name, Id inode);
@@ -73,7 +91,7 @@ private:
   Database &db_;
   Id workspace_;
   std::string scope_;
-  std::unordered_map<Id, Node> nodes_;
+  std::shared_ptr<ReadCache> cache_ = std::make_shared<ReadCache>();
 };
 
 void mount_workspace(std::string_view name, const std::filesystem::path &path);

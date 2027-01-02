@@ -55,6 +55,15 @@ public:
     }
     epoch = number(rows.front()[0]);
     next = number(rows.front()[1]);
+    // READ COMMITTED sees every fork that finished before the source
+    // lock. Do not lock children in reverse drop order. A concurrent
+    // uncommitted drop can only cause one conservative epoch advance.
+    auto frozen = db.query("SELECT 1 FROM ofs_workspace WHERE source_id=" + to_string(workspace) +
+                           " AND cutoff=" + to_string(epoch) + " LIMIT 1");
+    if (!frozen.empty()) {
+      db.query("UPDATE ofs_workspace SET head=head+1 WHERE workspace=" + to_string(workspace));
+      ++epoch;
+    }
   }
 
   void commit() { tx_.commit(); }
@@ -93,10 +102,23 @@ View::View(Database &db, Id workspace, std::string_view name) : db_(db), workspa
   scope_ += ")";
 }
 
+Snapshot View::snapshot(Id child)
+{
+  return {child, workspace_, 0, scope_, cache_};
+}
+
+View::View(Database &db, const Snapshot &snapshot)
+    : db_(db), workspace_(snapshot.child), cache_(snapshot.cache)
+{
+  // Every older ancestor is already constrained below this cutoff.
+  scope_ = "(workspace=" + to_string(workspace_) + " OR (" + snapshot.scope +
+           " AND epoch<=" + to_string(snapshot.cutoff) + "))";
+}
+
 Node View::stat(Id inode)
 {
-  auto it = nodes_.find(inode);
-  if (it != nodes_.end()) {
+  auto it = cache_->nodes.find(inode);
+  if (it != cache_->nodes.end()) {
     return it->second;
   }
   auto rows = db_.query("SELECT parent,mode,byte_length,mtime_ns,ctime_ns,link_target FROM ofs_inode WHERE " +
@@ -109,10 +131,12 @@ Node View::stat(Id inode)
             std::stoll(r[3]), std::stoll(r[4]), r[5]};
   // Single-writer read-through cache for the metadata needed on every read.
   // No file data or directory trees have to be loaded on mount.
-  if (nodes_.size() >= 1024) {
-    nodes_.clear();
+  if (cache_->nodes.size() >= 16384) {
+    auto root = cache_->nodes.extract(root_inode);
+    cache_->nodes.clear();
+    if (root) cache_->nodes.insert(std::move(root));
   }
-  nodes_.emplace(inode, node);
+  cache_->nodes.emplace(inode, node);
   return node;
 }
 
@@ -124,9 +148,15 @@ Id View::lookup_id(Id parent, std::string_view name)
   if (name == "..") {
     return stat(parent).parent;
   }
+  auto key = std::make_pair(parent, std::string(name));
+  auto it = cache_->names.find(key);
+  if (it != cache_->names.end()) return it->second;
   auto rows = db_.query("SELECT inode FROM ofs_edge WHERE " + scope_ + " AND parent=" + to_string(parent) +
                         " AND name=" + hex(name) + " ORDER BY epoch DESC LIMIT 1");
-  return rows.empty() ? 0 : number(rows.front()[0]);
+  Id found = rows.empty() ? 0 : number(rows.front()[0]);
+  if (cache_->names.size() >= 16384) cache_->names.clear();
+  if (found) cache_->names.emplace(std::move(key), found);
+  return found;
 }
 
 Node View::lookup(Id parent, std::string_view name)
@@ -148,6 +178,11 @@ std::vector<Entry> View::entries(Id parent)
     if (row[0] != previous) {
       previous = row[0];
       if (Id inode = number(row[1])) {
+        // A directory walk already resolved each visible edge. Retain it
+        // for the following stat/open calls without issuing a second query.
+        if (cache_->names.size() < 16384) {
+          cache_->names.emplace(std::make_pair(parent, row[0]), inode);
+        }
         result.push_back({row[0], inode});
       }
     }
@@ -157,7 +192,15 @@ std::vector<Entry> View::entries(Id parent)
 
 void View::save(Id epoch, const Node &node)
 {
-  nodes_.erase(node.id);
+  // A pending fork pins the previous generation. Start empty instead of
+  // copying the entire cache on a write to either branch.
+  if (!cache_.unique()) cache_ = std::make_shared<ReadCache>();
+  cache_->nodes.erase(node.id);
+  auto it = cache_->chunks.lower_bound({node.id, 0});
+  while (it != cache_->chunks.end() && it->first.first == node.id) {
+    cache_->bytes -= it->second.size();
+    it = cache_->chunks.erase(it);
+  }
   db_.query("INSERT INTO ofs_inode VALUES " + inode_values(workspace_, epoch, node) +
             " ON DUPLICATE KEY UPDATE parent=VALUES(parent),mode=VALUES(mode),"
             "byte_length=VALUES(byte_length),mtime_ns=VALUES(mtime_ns),ctime_ns=VALUES(ctime_ns)");
@@ -165,6 +208,8 @@ void View::save(Id epoch, const Node &node)
 
 void View::link(Id epoch, Id parent, std::string_view name, Id inode)
 {
+  if (!cache_.unique()) cache_ = std::make_shared<ReadCache>();
+  cache_->names.erase({parent, std::string(name)});
   db_.query("INSERT INTO ofs_edge VALUES " + edge_values(workspace_, epoch, parent, name, inode) +
             " ON DUPLICATE KEY UPDATE inode=VALUES(inode)");
 }
@@ -279,21 +324,24 @@ std::string View::read_range(Id inode, Id offset, size_t length)
     return result;
   }
   const Id end = offset + length;
-  auto rows = db_.query("SELECT part,payload FROM ofs_block WHERE " + scope_ + " AND inode=" +
-                        to_string(inode) + " AND part BETWEEN " + to_string(offset / block_size) +
-                        " AND " + to_string((end - 1) / block_size) + " ORDER BY part,epoch DESC");
-  Id previous = UINT64_MAX;
+  // Apply versions in ascending epoch order. Replacements clear any
+  // previously visible tail, including through a zero-length tombstone.
+  auto rows = db_.query("SELECT part,payload,patch_offset FROM ofs_block WHERE " + scope_ +
+                        " AND inode=" + to_string(inode) + " AND part BETWEEN " +
+                        to_string(offset / block_size) + " AND " + to_string((end - 1) / block_size) +
+                        " ORDER BY part,epoch");
   for (const auto &row : rows) {
-    Id part = number(row[0]);
-    if (part == previous) {
-      continue;
+    const Id base = number(row[0]) * block_size;
+    const int patch = std::stoi(row[2]);
+    if (patch < 0) {
+      std::fill(result.begin() + (std::max(offset, base) - offset),
+                result.begin() + (std::min(end, base + block_size) - offset), '\0');
     }
-    previous = part;
-    const Id base = part * block_size;
-    const Id from = std::max(offset, base);
-    const Id until = std::min(end, base + row[1].size());
+    const Id start = base + std::max(0, patch);
+    const Id from = std::max(offset, start);
+    const Id until = std::min(end, start + row[1].size());
     if (until > from) {
-      row[1].copy(result.data() + (from - offset), until - from, from - base);
+      row[1].copy(result.data() + (from - offset), until - from, from - start);
     }
   }
   return result;
@@ -309,7 +357,48 @@ std::string View::read(Id inode, off_t offset, size_t length)
     fail(EISDIR);
   }
   const Id start = offset;
-  return start >= node.size ? std::string() : read_range(inode, start, std::min<Id>(length, node.size - start));
+  if (start >= node.size || !length) return {};
+  length = std::min<Id>(length, node.size - start);
+  auto key = std::make_pair(inode, start);
+  auto it = cache_->chunks.find(key);
+  if (it != cache_->chunks.end() && it->second.size() >= length) {
+    return it->second.substr(0, length);
+  }
+  auto chunk = read_range(inode, start, length);
+  if (cache_->chunks.size() < 16384 && cache_->bytes + length <= 32 * 1024 * 1024 &&
+      cache_->chunks.emplace(key, chunk).second) {
+    cache_->bytes += length;
+  }
+  return chunk;
+}
+
+// A first partial write to an inherited block needs no ancestor read.
+// Coalesce subsequent edits in this epoch into one contiguous span. Any
+// gap must retain the inherited bytes. A replacement stays a replacement.
+void View::patch(Block &block, size_t offset)
+{
+  auto rows = db_.query("SELECT patch_offset,payload FROM ofs_block WHERE workspace=" +
+                        to_string(workspace_) + " AND inode=" + to_string(block.inode) +
+                        " AND part=" + to_string(block.part) + " AND epoch=" + to_string(block.epoch));
+  if (rows.empty()) {
+    block.patch_offset = static_cast<int>(offset);
+    return;
+  }
+  const int previous = std::stoi(rows[0][0]);
+  const size_t begin = std::max(previous, 0);
+  const size_t end = begin + rows[0][1].size();
+  const size_t left = std::min(begin, offset);
+  const size_t right = std::max(end, offset + block.bytes.size());
+  std::string merged;
+  if (previous < 0) {
+    merged = std::move(rows[0][1]);
+    merged.resize(right, '\0');
+  } else {
+    block.patch_offset = static_cast<int>(left);
+    merged = read_range(block.inode, block.part * block_size + left, right - left);
+  }
+  block.bytes.copy(merged.data() + (offset - left), block.bytes.size());
+  block.bytes = std::move(merged);
 }
 
 void View::write(Id inode, off_t offset, std::string_view bytes)
@@ -331,14 +420,12 @@ void View::write(Id inode, off_t offset, std::string_view bytes)
   for (Id base = start - start % block_size; base < end; base += block_size) {
     const Id from = std::max(base, start);
     const Id until = std::min(base + block_size, end);
-    const Id old_end = std::min(base + block_size, node.size);
-    std::string block;
-    if (base < old_end && (from > base || until < old_end)) {
-      block = read_range(inode, base, old_end - base);
+    Block block{workspace_, inode, base / block_size, change.epoch,
+                std::string(bytes.substr(from - start, until - from))};
+    if (from != base || until < std::min(base + block_size, node.size)) {
+      patch(block, from - base);
     }
-    block.resize(std::max<Id>(block.size(), until - base), '\0');
-    bytes.copy(block.data() + (from - base), until - from, from - start);
-    blocks.push_back({workspace_, inode, base / block_size, change.epoch, std::move(block)});
+    blocks.push_back(std::move(block));
   }
   db_.put_blocks(blocks);
   node.size = std::max(node.size, end);

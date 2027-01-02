@@ -31,18 +31,25 @@ struct Block {
   Id part;
   Id epoch;
   std::string bytes;
+  // -1 replaces the entire block (including a zero tail). Otherwise apply
+  // these bytes over the earlier epochs at the indicated offset.
+  int patch_offset = -1;
 };
 
 class Database {
 public:
-  Database();
+  Database() : db_(nullptr, mysql_close), statement_(nullptr, mysql_stmt_close) {}
+  void begin();
   Rows query(const std::string &sql);
+  uint64_t affected_rows() const { return mysql_affected_rows(db_.get()); }
   void put_blocks(std::vector<Block> &blocks);
 
 private:
+  void connect();
   std::unique_ptr<MYSQL, decltype(&mysql_close)> db_;
   std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> statement_;
   size_t prepared_count_ = 0;
+  bool isolation_set_ = false;
 };
 
 // Never reconnect mid-transaction, or retry a commit with uncertain outcome.
